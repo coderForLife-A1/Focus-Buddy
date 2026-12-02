@@ -117,9 +117,7 @@ export default function Dashboard() {
   const [runCommandBarScan, setRunCommandBarScan] = useState(false);
 
   useEffect(() => {
-    const token = window.localStorage.getItem("sb-access-token") ||
-      Object.keys(window.localStorage).find(key => key.startsWith("sb-") && key.endsWith("-auth-token"));
-    if (!token) {
+    if (!window.localStorage.getItem("focusbuddy-session")) {
       navigate("/login", { replace: true });
     }
   }, [navigate]);

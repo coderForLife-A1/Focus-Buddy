@@ -1,0 +1,269 @@
+import os
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator, Optional
+
+from sqlalchemy import (
+    CheckConstraint,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    event,
+    inspect,
+    select,
+    text,
+)
+from sqlalchemy.engine import Engine, URL
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+
+_configured_database_path = Path(
+    os.getenv("FOCUSBUDDY_DB_PATH", str(Path(__file__).with_name("focusbuddy.db")))
+).expanduser()
+DATABASE_PATH = (
+    _configured_database_path
+    if _configured_database_path.is_absolute()
+    else Path(__file__).parent / _configured_database_path
+).resolve()
+DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+engine = create_engine(
+    URL.create("sqlite", database=str(DATABASE_PATH)),
+    connect_args={"check_same_thread": False},
+)
+event.listen(
+    engine,
+    "connect",
+    lambda connection, _record: connection.execute("PRAGMA foreign_keys=ON"),
+)
+SessionFactory = sessionmaker(bind=engine, expire_on_commit=False)
+_initialization_lock = threading.RLock()
+_initialized_engines: set[int] = set()
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+
+
+class FocusSession(Base):
+    __tablename__ = "focus_sessions"
+    __table_args__ = (
+        CheckConstraint("session_ms >= 0", name="ck_focus_sessions_session_ms"),
+        CheckConstraint("focus_ms >= 0", name="ck_focus_sessions_focus_ms"),
+        CheckConstraint("focus_rate >= 0 AND focus_rate <= 100", name="ck_focus_sessions_focus_rate"),
+        CheckConstraint("distraction_count >= 0", name="ck_focus_sessions_distractions"),
+        UniqueConstraint("user_id", "client_session_id", name="uq_focus_session_user_client"),
+        Index("ix_focus_sessions_user_ended", "user_id", "ended_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    client_session_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    started_at: Mapped[str] = mapped_column(String, nullable=False)
+    ended_at: Mapped[str] = mapped_column(String, nullable=False)
+    session_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    focus_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    focus_rate: Mapped[float] = mapped_column(Float, nullable=False)
+    distraction_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class Todo(Base):
+    __tablename__ = "todos"
+    __table_args__ = (
+        Index("ix_todos_user_done_id", "user_id", "is_done", "id"),
+        Index("ix_todos_user_due_date", "user_id", "due_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    is_done: Mapped[bool] = mapped_column(nullable=False, default=False)
+    due_date: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    created_at: Mapped[str] = mapped_column(String, nullable=False)
+    updated_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class CalendarEvent(Base):
+    __tablename__ = "calendar_events"
+    __table_args__ = (Index("ix_calendar_events_user_start", "user_id", "start_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    start_at: Mapped[str] = mapped_column(String, nullable=False)
+    end_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    created_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class Summary(Base):
+    __tablename__ = "summaries"
+    __table_args__ = (Index("ix_summaries_user_created", "user_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    source_text: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_text: Mapped[str] = mapped_column(Text, nullable=False)
+    provider: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+def _column_expr(columns: set[str], column: str, fallback: str) -> str:
+    if column == "user_id":
+        return "COALESCE(user_id, 'legacy')" if column in columns else "'legacy'"
+    return column if column in columns else fallback
+
+
+def _migrate_user_scoped_table(connection, table_name: str) -> None:
+    inspector = inspect(connection)
+    if table_name not in inspector.get_table_names():
+        return
+
+    columns = {column["name"] for column in inspector.get_columns(table_name)}
+    if "user_id" in columns:
+        connection.exec_driver_sql(
+            f"INSERT OR IGNORE INTO users (id) "
+            f"SELECT DISTINCT user_id FROM {table_name} "
+            "WHERE user_id IS NOT NULL AND user_id != ''"
+        )
+    user_column = next(
+        (column for column in inspector.get_columns(table_name) if column["name"] == "user_id"),
+        None,
+    )
+    foreign_keys = inspector.get_foreign_keys(table_name)
+    has_user_foreign_key = any(
+        key.get("referred_table") == "users" and key.get("constrained_columns") == ["user_id"]
+        for key in foreign_keys
+    )
+    if user_column and not user_column["nullable"] and has_user_foreign_key:
+        return
+
+    connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table_name}__new")
+    if table_name == "focus_sessions":
+        connection.exec_driver_sql(
+            """CREATE TABLE focus_sessions__new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                client_session_id TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL,
+                session_ms INTEGER NOT NULL CHECK (session_ms >= 0),
+                focus_ms INTEGER NOT NULL CHECK (focus_ms >= 0),
+                focus_rate REAL NOT NULL CHECK (focus_rate >= 0 AND focus_rate <= 100),
+                distraction_count INTEGER NOT NULL CHECK (distraction_count >= 0),
+                created_at TEXT NOT NULL,
+                UNIQUE (user_id, client_session_id)
+            )"""
+        )
+        columns_to_copy = [
+            ("id", "NULL"),
+            ("user_id", "'legacy'"),
+            ("client_session_id", "NULL"),
+            ("started_at", "''"),
+            ("ended_at", "''"),
+            ("session_ms", "0"),
+            ("focus_ms", "0"),
+            ("focus_rate", "0"),
+            ("distraction_count", "0"),
+            ("created_at", "CURRENT_TIMESTAMP"),
+        ]
+    else:
+        connection.exec_driver_sql(
+            """CREATE TABLE todos__new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                is_done BOOLEAN NOT NULL DEFAULT 0,
+                due_date TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        columns_to_copy = [
+            ("id", "NULL"),
+            ("user_id", "'legacy'"),
+            ("title", "''"),
+            ("is_done", "0"),
+            ("due_date", "NULL"),
+            ("created_at", "CURRENT_TIMESTAMP"),
+            ("updated_at", "CURRENT_TIMESTAMP"),
+        ]
+
+    target_columns = ", ".join(column for column, _ in columns_to_copy)
+    source_expressions = ", ".join(
+        _column_expr(columns, column, fallback) for column, fallback in columns_to_copy
+    )
+    connection.exec_driver_sql(
+        f"INSERT INTO {table_name}__new ({target_columns}) "
+        f"SELECT {source_expressions} FROM {table_name}"
+    )
+    connection.exec_driver_sql(f"DROP TABLE {table_name}")
+    connection.exec_driver_sql(f"ALTER TABLE {table_name}__new RENAME TO {table_name}")
+
+
+def initialize_database(database_engine: Engine = engine) -> None:
+    engine_key = id(database_engine)
+    with _initialization_lock:
+        if engine_key in _initialized_engines:
+            return
+
+        Base.metadata.create_all(database_engine)
+        with database_engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT OR IGNORE INTO users (id) VALUES ('legacy')"
+            )
+            _migrate_user_scoped_table(connection, "focus_sessions")
+            _migrate_user_scoped_table(connection, "todos")
+
+        for table in Base.metadata.tables.values():
+            for index in table.indexes:
+                index.create(bind=database_engine, checkfirst=True)
+        _initialized_engines.add(engine_key)
+
+
+@contextmanager
+def database_session() -> Iterator[Session]:
+    initialize_database()
+    session = SessionFactory()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def ensure_user(user_id: str) -> None:
+    with database_session() as db:
+        if db.get(User, user_id) is None:
+            db.add(User(id=user_id))
+
+
+def check_database() -> None:
+    with engine.connect() as connection:
+        connection.execute(select(text("1"))).scalar_one()
+        existing_tables = set(inspect(connection).get_table_names())
+        required_tables = {
+            "users",
+            "focus_sessions",
+            "todos",
+            "calendar_events",
+            "summaries",
+        }
+        missing_tables = sorted(required_tables - existing_tables)
+        if missing_tables:
+            raise RuntimeError(f"Required database tables are missing: {', '.join(missing_tables)}")

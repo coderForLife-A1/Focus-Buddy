@@ -1,12 +1,12 @@
 # FocusBuddy
 
-FocusBuddy is a productivity web app with a static frontend and a Python Flask backend.
+FocusBuddy is a productivity web app with a static frontend and a Python API backend.
 
 ## Current Stack
 
 - Frontend: React + Vite + Tailwind (`src/`)
-- Backend: Flask app in `api/index.py`
-- Database: Supabase (Postgres)
+- Backend: FastAPI entrypoint in `api/main.py`, with existing Flask routes mounted for compatibility
+- Database: local SQLite database managed by SQLAlchemy
 - Deployment routing: `vercel.json` routes `/api/*` to `api/index.py` and serves SPA from `dist/`
 
 ## Project Structure
@@ -22,6 +22,8 @@ Focus Buddy/
 ├── api/
 │   ├── .env
 │   ├── index.py
+│   ├── main.py
+│   ├── database.py
 │   ├── requirements.txt
 │   └── schema.sql
 ├── frontend/
@@ -73,12 +75,7 @@ All backend routes are exposed under `/api`:
 
 ## Environment Variables
 
-Create `api/.env` with:
-
-```env
-SUPABASE_URL=your_supabase_url
-SUPABASE_SERVICE_ROLE_KEY=your_legacy_jwt_service_role_key
-```
+The SQLite database is created and migrated automatically. Optionally set `FOCUSBUDDY_DB_PATH` in `api/.env` to choose another database file.
 
 Optional variables:
 
@@ -86,30 +83,23 @@ Optional variables:
 - `AI_PROVIDER` (`openrouter`)
 - `FLASK_SECRET_KEY` or `SESSION_SECRET` (strongly recommended for stable app sessions)
 - `CORS_ALLOW_ORIGINS` (comma-separated, for example `http://localhost:5500`)
-- `PORT` (default `5000`)
+- `PORT` (default `5000`, used by the legacy Flask entrypoint)
 
-Note: with the current dependency versions, use a JWT-style Supabase key for backend auth.
-
-## Database Setup
-
-Run the SQL in `api/schema.sql` once in Supabase SQL Editor to create required tables:
-
-- `public.focus_sessions`
-- `public.todos`
+`api/schema.sql` documents the SQLite schema. Existing local session and task tables are migrated automatically; rows without an owner are assigned to the `legacy` user.
+The current login is a local demo gate, not account authentication. API data is isolated by a signed, cookie-backed guest ID; bearer-token authentication is not enabled.
 
 ## Local Development
 
 1. Install backend dependencies:
 
 ```bash
-cd api
-pip install -r requirements.txt
+python -m pip install -r api/requirements.txt
 ```
 
 2. Start backend API:
 
 ```bash
-python index.py
+python -m uvicorn api.main:app --reload
 ```
 
 3. Install frontend dependencies:
@@ -132,25 +122,19 @@ http://localhost:5173
 
 ## Troubleshooting
 
-- Invalid Supabase key on startup (`Invalid API key`):
-	Use a JWT-style legacy `service_role` key in `SUPABASE_SERVICE_ROLE_KEY` (usually starts with `eyJ` and has three dot-separated parts).
-
-- Tables not found (`PGRST205` for `public.todos` or `public.focus_sessions`):
-	Run `api/schema.sql` in Supabase SQL Editor, then retry the API calls.
-
 - API health check:
 
 ```bash
-curl http://127.0.0.1:5000/api/health
+curl http://127.0.0.1:8000/health
 ```
 
-Expected: `{"ok": true, "supabaseConfigured": true, ...}`
+The health endpoint runs `SELECT 1` and verifies the required SQLite tables, returning HTTP 503 with error details when the check fails.
 
 - Database route checks:
 
 ```bash
-curl http://127.0.0.1:5000/api/todos
-curl http://127.0.0.1:5000/api/focus-sessions
+curl http://127.0.0.1:8000/api/todos
+curl http://127.0.0.1:8000/api/focus-sessions
 ```
 
 If both routes return JSON (not 500 errors), database connectivity and schema are configured correctly.

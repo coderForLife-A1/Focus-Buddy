@@ -3,7 +3,6 @@ import os
 import re
 import secrets
 import time
-import base64
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -13,7 +12,15 @@ from urllib import request as urlrequest
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, session
-from supabase import Client, create_client
+from sqlalchemy import select
+
+from api.database import (
+    FocusSession,
+    Todo,
+    check_database,
+    database_session,
+    ensure_user,
+)
 
 load_dotenv()
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -46,60 +53,6 @@ def _is_truthy_env(var_name: str, default: bool = False) -> bool:
     if raw_value is None:
         return default
     return str(raw_value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _initialize_supabase_client() -> Client:
-    supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
-    supabase_key = (
-        (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-        or (os.environ.get("SUPABASE_KEY") or "").strip()
-        or (os.environ.get("SUPABASE_ANON_KEY") or "").strip()
-    )
-
-    missing_vars = []
-    if not supabase_url:
-        missing_vars.append("SUPABASE_URL")
-    if not supabase_key:
-        missing_vars.append("SUPABASE_SERVICE_ROLE_KEY or SUPABASE_KEY")
-
-    if missing_vars:
-        raise RuntimeError(
-            f"Missing required environment variables for Supabase: {', '.join(missing_vars)}"
-        )
-
-    # The Python Supabase client expects JWT-style keys (anon/service_role),
-    # not sb_publishable_* browser keys.
-    if supabase_key.startswith("sb_publishable_"):
-        raise RuntimeError(
-            "Invalid Supabase key for backend: got sb_publishable_* key. "
-            "Set SUPABASE_SERVICE_ROLE_KEY (recommended) or SUPABASE_ANON_KEY/SUPABASE_KEY with a JWT-style key from Supabase project settings."
-        )
-
-    try:
-        return create_client(supabase_url, supabase_key)
-    except Exception as exc:
-        raise RuntimeError(f"Failed to initialize Supabase client: {exc}") from exc
-
-
-_supabase_client: Optional[Client] = None
-_supabase_init_error: Optional[str] = None
-
-
-def _ensure_supabase_client() -> Client:
-    global _supabase_client, _supabase_init_error
-
-    if _supabase_client is not None:
-        return _supabase_client
-
-    if _supabase_init_error is not None:
-        raise RuntimeError(_supabase_init_error)
-
-    try:
-        _supabase_client = _initialize_supabase_client()
-        return _supabase_client
-    except Exception as exc:
-        _supabase_init_error = str(exc)
-        raise
 
 
 def _utc_now_iso() -> str:
@@ -386,10 +339,6 @@ def _ai_summarize_with_openrouter(api_key: str, text: str, ratio_percent: float)
     raise OpenRouterFallbackError(attempt_failures)
 
 
-def _get_supabase_client() -> Client:
-    return _ensure_supabase_client()
-
-
 def _extract_bearer_token() -> str:
     auth_header = str(request.headers.get("Authorization") or "").strip()
     if auth_header.lower().startswith("bearer "):
@@ -397,70 +346,33 @@ def _extract_bearer_token() -> str:
         if token:
             return token
 
-    # Optional fallback header some clients use for proxied auth.
-    return str(request.headers.get("X-Supabase-Auth") or "").strip()
-
-
-def _decode_unverified_jwt_sub(token: str) -> Optional[str]:
-    parts = token.split(".")
-    if len(parts) < 2:
-        return None
-
-    payload_segment = parts[1]
-    padding = "=" * ((4 - (len(payload_segment) % 4)) % 4)
-    try:
-        decoded = base64.urlsafe_b64decode((payload_segment + padding).encode("utf-8")).decode("utf-8")
-        payload = json.loads(decoded)
-        sub = str(payload.get("sub") or "").strip()
-        return sub or None
-    except Exception:
-        return None
+    return ""
 
 
 def _get_request_user_id(required: bool = True) -> Tuple[Optional[str], Optional[str]]:
     token = _extract_bearer_token()
-    if not token:
-        if required:
-            # Backward-compatible guest mode for static pages that do not yet
-            # attach Supabase JWTs. Data stays user-scoped via session cookie.
-            guest_user_id = str(session.get("focusbuddy_guest_user_id") or "").strip()
-            if not guest_user_id:
-                guest_user_id = f"guest-{secrets.token_urlsafe(18)}"
-                session["focusbuddy_guest_user_id"] = guest_user_id
-            return guest_user_id, None
+    if token:
+        return None, "Bearer token authentication is not configured for local database mode"
+    if not required:
         return None, None
 
-    supabase = _get_supabase_client()
-    try:
-        user_response = supabase.auth.get_user(token)
-        user_obj = getattr(user_response, "user", None)
-
-        if user_obj is None and isinstance(user_response, dict):
-            user_obj = user_response.get("user")
-
-        user_id = str(getattr(user_obj, "id", None) or (user_obj.get("id") if isinstance(user_obj, dict) else "") or "").strip()
-        if user_id:
-            return user_id, None
-    except Exception:
-        # Continue to non-verifying fallback extraction so serverless requests
-        # can still be scoped when auth-user fetch is temporarily unavailable.
-        pass
-
-    fallback_sub = _decode_unverified_jwt_sub(token)
-    if fallback_sub:
-        return fallback_sub, None
-
-    return None, "Invalid Supabase auth token"
+    guest_user_id = str(session.get("focusbuddy_guest_user_id") or "").strip()
+    if not guest_user_id:
+        guest_user_id = f"guest-{secrets.token_urlsafe(18)}"
+        session["focusbuddy_guest_user_id"] = guest_user_id
+    ensure_user(guest_user_id)
+    return guest_user_id, None
 
 
 def _serialize_todo(row: Dict[str, Any]) -> Dict[str, Any]:
+    get_value = row.get if isinstance(row, dict) else lambda key: getattr(row, key)
     return {
-        "id": row.get("id"),
-        "title": row.get("title"),
-        "isDone": bool(row.get("is_done")),
-        "dueDate": row.get("due_date"),
-        "createdAt": row.get("created_at"),
-        "updatedAt": row.get("updated_at"),
+        "id": get_value("id"),
+        "title": get_value("title"),
+        "isDone": bool(get_value("is_done")),
+        "dueDate": get_value("due_date"),
+        "createdAt": get_value("created_at"),
+        "updatedAt": get_value("updated_at"),
     }
 
 
@@ -626,10 +538,9 @@ def _fallback_sorted_tasks_for_user(user_id: Optional[str]) -> list[Dict[str, An
     if not user_id:
         return []
 
-    supabase = _get_supabase_client()
-    result = supabase.table("todos").select("*").eq("user_id", user_id).execute()
-    rows = result.data or []
-    todos = [_serialize_todo(row) for row in rows]
+    with database_session() as db:
+        rows = db.scalars(select(Todo).where(Todo.user_id == user_id)).all()
+        todos = [_serialize_todo(row) for row in rows]
 
     def sort_key(item: Dict[str, Any]):
         due_date = item.get("dueDate") or "9999-12-31"
@@ -741,26 +652,28 @@ def _extract_focus_task_keys(row: Dict[str, Any]) -> list[str]:
 
 
 def _fetch_focus_minutes_index_for_velocity(user_id: str) -> Tuple[Dict[str, float], float, Optional[str]]:
-    supabase = _get_supabase_client()
     try:
-        result = supabase.table("focus_sessions").select("*").eq("user_id", user_id).limit(1000).execute()
+        with database_session() as db:
+            rows = db.scalars(
+                select(FocusSession)
+                .where(FocusSession.user_id == user_id)
+                .order_by(FocusSession.id.desc())
+                .limit(1000)
+            ).all()
     except Exception as exc:
         return {}, 0.0, f"Failed to load focus sessions: {exc}"
 
-    rows = result.data or []
     total_focus_minutes = 0.0
     focus_by_task_key: Dict[str, float] = {}
 
     for row in rows:
-        if not isinstance(row, dict):
-            continue
-
-        duration_minutes = _extract_focus_minutes_from_row(row)
+        row_data = {column.name: getattr(row, column.name) for column in row.__table__.columns}
+        duration_minutes = _extract_focus_minutes_from_row(row_data)
         if duration_minutes <= 0:
             continue
 
         total_focus_minutes += duration_minutes
-        row_task_keys = _extract_focus_task_keys(row)
+        row_task_keys = _extract_focus_task_keys(row_data)
         for key in row_task_keys:
             focus_by_task_key[key] = focus_by_task_key.get(key, 0.0) + duration_minutes
 
@@ -1201,7 +1114,6 @@ def cipher_intent():
 
 @app.route("/api/focus-sessions", methods=["POST"])
 def create_focus_session():
-    supabase = _get_supabase_client()
     user_id, user_error = _get_request_user_id()
     if user_error:
         return _json_error("Unauthorized", 401, {"reason": user_error})
@@ -1243,28 +1155,25 @@ def create_focus_session():
     }
 
     try:
-        session_id = None
-        if client_session_id:
-            existing = (
-                supabase.table("focus_sessions")
-                .select("id")
-                .eq("user_id", user_id)
-                .eq("client_session_id", client_session_id)
-                .limit(1)
-                .execute()
-            )
-            existing_rows = existing.data or []
-            if existing_rows:
-                session_id = existing_rows[0].get("id")
-                updated = supabase.table("focus_sessions").update(row).eq("id", session_id).eq("user_id", user_id).execute()
-                updated_rows = updated.data or []
-                if updated_rows:
-                    session_id = updated_rows[0].get("id", session_id)
-
-        if session_id is None:
-            inserted = supabase.table("focus_sessions").insert(row).execute()
-            inserted_rows = inserted.data or []
-            session_id = inserted_rows[0].get("id") if inserted_rows else None
+        with database_session() as db:
+            session_row = None
+            if client_session_id:
+                session_row = db.scalar(
+                    select(FocusSession)
+                    .where(
+                        FocusSession.user_id == user_id,
+                        FocusSession.client_session_id == client_session_id,
+                    )
+                    .limit(1)
+                )
+            if session_row is None:
+                session_row = FocusSession(**row)
+                db.add(session_row)
+            else:
+                for field, value in row.items():
+                    setattr(session_row, field, value)
+            db.flush()
+            session_id = session_row.id
 
         return jsonify({"ok": True, "id": session_id})
     except Exception as exc:
@@ -1273,7 +1182,6 @@ def create_focus_session():
 
 @app.route("/api/focus-sessions", methods=["GET"])
 def list_focus_sessions():
-    supabase = _get_supabase_client()
     user_id, user_error = _get_request_user_id()
     if user_error:
         return _json_error("Unauthorized", 401, {"reason": user_error})
@@ -1282,22 +1190,29 @@ def list_focus_sessions():
     to_date = (request.args.get("to") or "").strip()
 
     try:
-        query = supabase.table("focus_sessions").select("*").eq("user_id", user_id).order("id", desc=True).limit(100)
+        query = select(FocusSession).where(FocusSession.user_id == user_id)
         if from_date:
-            query = query.gte("ended_at", from_date)
+            query = query.where(FocusSession.ended_at >= from_date)
         if to_date:
-            query = query.lte("ended_at", f"{to_date}T23:59:59.999999+00:00")
+            query = query.where(FocusSession.ended_at <= f"{to_date}T23:59:59.999999+00:00")
+        query = query.order_by(FocusSession.id.desc()).limit(100)
 
-        result = query.execute()
-        sessions = result.data or []
+        with database_session() as db:
+            session_rows = db.scalars(query).all()
+            sessions = [
+                {column.name: getattr(row, column.name) for column in row.__table__.columns}
+                for row in session_rows
+            ]
 
-        total_sessions = len(sessions)
-        total_session_ms = sum(int(item.get("session_ms") or 0) for item in sessions)
-        total_focus_ms = sum(int(item.get("focus_ms") or 0) for item in sessions)
-        total_distractions = sum(int(item.get("distraction_count") or 0) for item in sessions)
-        avg_focus_rate = 0.0
-        if total_sessions > 0:
-            avg_focus_rate = sum(float(item.get("focus_rate") or 0.0) for item in sessions) / total_sessions
+        total_sessions = len(session_rows)
+        total_session_ms = sum(int(item.session_ms or 0) for item in session_rows)
+        total_focus_ms = sum(int(item.focus_ms or 0) for item in session_rows)
+        total_distractions = sum(int(item.distraction_count or 0) for item in session_rows)
+        avg_focus_rate = (
+            sum(float(item.focus_rate or 0.0) for item in session_rows) / total_sessions
+            if total_sessions
+            else 0.0
+        )
 
         summary = {
             "total_sessions": total_sessions,
@@ -1314,13 +1229,13 @@ def list_focus_sessions():
 
 @app.route("/api/focus-sessions", methods=["DELETE"])
 def delete_focus_sessions():
-    supabase = _get_supabase_client()
     user_id, user_error = _get_request_user_id()
     if user_error:
         return _json_error("Unauthorized", 401, {"reason": user_error})
 
     try:
-        supabase.table("focus_sessions").delete().eq("user_id", user_id).execute()
+        with database_session() as db:
+            db.query(FocusSession).filter(FocusSession.user_id == user_id).delete()
         return jsonify({"ok": True, "message": "All history cleared successfully"})
     except Exception as exc:
         return _json_error("Failed to clear history", 500, {"reason": str(exc)})
@@ -1334,22 +1249,24 @@ def developer_velocity():
     if not user_id:
         return _json_error("Unable to resolve user context", 400)
 
-    supabase = _get_supabase_client()
     try:
-        result = supabase.table("todos").select("*").eq("user_id", user_id).eq("is_done", True).order("updated_at", desc=True).execute()
+        with database_session() as db:
+            completed_rows = db.scalars(
+                select(Todo)
+                .where(Todo.user_id == user_id, Todo.is_done.is_(True))
+                .order_by(Todo.updated_at.desc())
+            ).all()
     except Exception as exc:
         return _json_error("Failed to fetch completed tasks", 500, {"reason": str(exc)})
 
     completed_tasks = []
-    for row in result.data or []:
-        if not isinstance(row, dict):
-            continue
+    for row in completed_rows:
         completed_tasks.append(
             {
-                "id": row.get("id"),
-                "title": row.get("title"),
-                "createdDateTime": row.get("created_at"),
-                "completedDateTime": row.get("updated_at"),
+                "id": row.id,
+                "title": row.title,
+                "createdDateTime": row.created_at,
+                "completedDateTime": row.updated_at,
                 "estimatedMinutes": 60,
             }
         )
@@ -1386,14 +1303,17 @@ def developer_velocity():
 
 @app.route("/api/todos", methods=["GET"])
 def list_todos():
-    supabase = _get_supabase_client()
     user_id, user_error = _get_request_user_id()
     if user_error:
         return _json_error("Unauthorized", 401, {"reason": user_error})
 
     try:
-        result = supabase.table("todos").select("*").eq("user_id", user_id).order("is_done").order("id", desc=True).execute()
-        rows = result.data or []
+        with database_session() as db:
+            rows = db.scalars(
+                select(Todo)
+                .where(Todo.user_id == user_id)
+                .order_by(Todo.is_done, Todo.id.desc())
+            ).all()
         todos = [_serialize_todo(row) for row in rows]
         return jsonify({"todos": todos})
     except Exception as exc:
@@ -1402,7 +1322,6 @@ def list_todos():
 
 @app.route("/api/todos", methods=["POST"])
 def create_todo():
-    supabase = _get_supabase_client()
     user_id, user_error = _get_request_user_id()
     if user_error:
         return _json_error("Unauthorized", 401, {"reason": user_error})
@@ -1424,32 +1343,25 @@ def create_todo():
     now_iso = _utc_now_iso()
 
     try:
-        created = (
-            supabase.table("todos")
-            .insert(
-                {
-                    "user_id": user_id,
-                    "title": title,
-                    "is_done": False,
-                    "due_date": due_date,
-                    "created_at": now_iso,
-                    "updated_at": now_iso,
-                }
+        with database_session() as db:
+            todo = Todo(
+                user_id=user_id,
+                title=title,
+                is_done=False,
+                due_date=due_date,
+                created_at=now_iso,
+                updated_at=now_iso,
             )
-            .execute()
-        )
-        rows = created.data or []
-        if not rows:
-            return _json_error("Todo creation failed", 500)
-
-        return jsonify({"todo": _serialize_todo(rows[0])}), 201
+            db.add(todo)
+            db.flush()
+            serialized = _serialize_todo(todo)
+        return jsonify({"todo": serialized}), 201
     except Exception as exc:
         return _json_error("Failed to create todo", 500, {"reason": str(exc)})
 
 
 @app.route("/api/todos/<int:todo_id>", methods=["PATCH"])
 def update_todo(todo_id: int):
-    supabase = _get_supabase_client()
     user_id, user_error = _get_request_user_id()
     if user_error:
         return _json_error("Unauthorized", 401, {"reason": user_error})
@@ -1459,65 +1371,58 @@ def update_todo(todo_id: int):
         return _json_error("Nothing to update", 400)
 
     try:
-        existing_result = supabase.table("todos").select("*").eq("id", todo_id).eq("user_id", user_id).limit(1).execute()
-        existing_rows = existing_result.data or []
-        if not existing_rows:
-            return _json_error("Todo not found", 404)
+        with database_session() as db:
+            existing = db.scalar(
+                select(Todo)
+                .where(Todo.id == todo_id, Todo.user_id == user_id)
+                .limit(1)
+            )
+            if existing is None:
+                return _json_error("Todo not found", 404)
 
-        existing = existing_rows[0]
-        updates: Dict[str, Any] = {}
+            if "title" in payload:
+                candidate = str(payload.get("title", "")).strip()
+                if not candidate:
+                    return _json_error("Title cannot be empty", 400)
+                existing.title = candidate
 
-        if "title" in payload:
-            candidate = str(payload.get("title", "")).strip()
-            if not candidate:
-                return _json_error("Title cannot be empty", 400)
-            updates["title"] = candidate
+            if "isDone" in payload:
+                existing.is_done = bool(payload.get("isDone"))
 
-        if "isDone" in payload:
-            updates["is_done"] = bool(payload.get("isDone"))
-
-        if "dueDate" in payload:
-            candidate_due = payload.get("dueDate")
-            if candidate_due is None:
-                updates["due_date"] = None
-            else:
-                candidate_due_value = str(candidate_due).strip()
-                if candidate_due_value:
-                    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidate_due_value):
-                        return _json_error("dueDate must be in YYYY-MM-DD format", 400)
-                    updates["due_date"] = candidate_due_value
+            if "dueDate" in payload:
+                candidate_due = payload.get("dueDate")
+                if candidate_due is None:
+                    existing.due_date = None
                 else:
-                    updates["due_date"] = None
+                    candidate_due_value = str(candidate_due).strip()
+                    if candidate_due_value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidate_due_value):
+                        return _json_error("dueDate must be in YYYY-MM-DD format", 400)
+                    existing.due_date = candidate_due_value or None
 
-        if not updates:
-            return jsonify({"todo": _serialize_todo(existing)})
-
-        updates["updated_at"] = _utc_now_iso()
-
-        updated_result = supabase.table("todos").update(updates).eq("id", todo_id).eq("user_id", user_id).execute()
-        updated_rows = updated_result.data or []
-        if not updated_rows:
-            return _json_error("Todo update failed", 500)
-
-        return jsonify({"todo": _serialize_todo(updated_rows[0])})
+            existing.updated_at = _utc_now_iso()
+            db.flush()
+            serialized = _serialize_todo(existing)
+        return jsonify({"todo": serialized})
     except Exception as exc:
         return _json_error("Failed to update todo", 500, {"reason": str(exc)})
 
 
 @app.route("/api/todos/<int:todo_id>", methods=["DELETE"])
 def delete_todo(todo_id: int):
-    supabase = _get_supabase_client()
     user_id, user_error = _get_request_user_id()
     if user_error:
         return _json_error("Unauthorized", 401, {"reason": user_error})
 
     try:
-        existing_result = supabase.table("todos").select("id").eq("id", todo_id).eq("user_id", user_id).limit(1).execute()
-        existing_rows = existing_result.data or []
-        if not existing_rows:
-            return _json_error("Todo not found", 404)
-
-        supabase.table("todos").delete().eq("id", todo_id).eq("user_id", user_id).execute()
+        with database_session() as db:
+            existing = db.scalar(
+                select(Todo.id)
+                .where(Todo.id == todo_id, Todo.user_id == user_id)
+                .limit(1)
+            )
+            if existing is None:
+                return _json_error("Todo not found", 404)
+            db.query(Todo).filter(Todo.id == todo_id, Todo.user_id == user_id).delete()
         return jsonify({"ok": True})
     except Exception as exc:
         return _json_error("Failed to delete todo", 500, {"reason": str(exc)})
@@ -1540,13 +1445,11 @@ def tasks_alias_item(todo_id: int):
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify(
-        {
-            "ok": True,
-            "supabaseConfigured": True,
-            "provider": _infer_ai_provider(_get_ai_api_key()) if _get_ai_api_key() else None,
-        }
-    )
+    try:
+        check_database()
+    except Exception as exc:
+        return jsonify({"ok": False, "database": "unavailable", "error": str(exc)}), 503
+    return jsonify({"ok": True, "database": "available"})
 
 
 @app.errorhandler(404)

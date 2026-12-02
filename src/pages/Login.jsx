@@ -15,8 +15,7 @@ export default function LoginPage() {
             return;
         }
 
-        window.localStorage.setItem("sb-access-token", "demo-session");
-        window.localStorage.setItem("supabaseAccessToken", "demo-session");
+        window.localStorage.setItem("focusbuddy-session", "active");
         setError("");
         navigate("/dashboard", { replace: true });
     };
