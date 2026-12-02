@@ -1,8 +1,17 @@
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE,
+  name TEXT,
+  password_hash TEXT,
+  auth_provider TEXT NOT NULL DEFAULT 'local',
+  created_at TEXT,
+  updated_at TEXT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email
+  ON users (email);
 
 CREATE TABLE IF NOT EXISTS focus_sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

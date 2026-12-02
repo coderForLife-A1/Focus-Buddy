@@ -11,26 +11,30 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, session
+from flask import Flask, jsonify, make_response, redirect, request
 from sqlalchemy import select
 
+from api.auth import (
+    AuthError,
+    authenticate_local_user,
+    build_msal_auth_url,
+    exchange_msal_code,
+    exchange_msal_direct,
+    get_auth_config,
+    register_local_user,
+    verify_access_token,
+)
 from api.database import (
     FocusSession,
     Todo,
     check_database,
     database_session,
-    ensure_user,
 )
 
 load_dotenv()
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 app = Flask(__name__)
-app.secret_key = (os.getenv("FLASK_SECRET_KEY") or os.getenv("SESSION_SECRET") or "dev-secret-change-me").strip()
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
-app.config["SESSION_COOKIE_SECURE"] = (os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() == "true")
-app.config["SESSION_REFRESH_EACH_REQUEST"] = False
 
 INTENT_MODEL = "openrouter/free"
 SUMMARIZE_MODEL = "qwen/qwen3.6-plus:free"
@@ -349,19 +353,24 @@ def _extract_bearer_token() -> str:
     return ""
 
 
-def _get_request_user_id(required: bool = True) -> Tuple[Optional[str], Optional[str]]:
-    token = _extract_bearer_token()
-    if token:
-        return None, "Bearer token authentication is not configured for local database mode"
-    if not required:
-        return None, None
+def _unauthorized_response(reason: str):
+    response = make_response(
+        jsonify({"error": "Unauthorized", "detail": reason, "details": {"reason": reason}}),
+        401,
+    )
+    response.headers["WWW-Authenticate"] = "Bearer"
+    return response
 
-    guest_user_id = str(session.get("focusbuddy_guest_user_id") or "").strip()
-    if not guest_user_id:
-        guest_user_id = f"guest-{secrets.token_urlsafe(18)}"
-        session["focusbuddy_guest_user_id"] = guest_user_id
-    ensure_user(guest_user_id)
-    return guest_user_id, None
+
+def _get_request_user_id() -> Tuple[Optional[str], Optional[str]]:
+    token = _extract_bearer_token()
+    if not token:
+        return None, "Missing bearer token"
+    try:
+        auth_user = verify_access_token(token)
+    except AuthError as exc:
+        return None, exc.message
+    return auth_user.user_id, None
 
 
 def _serialize_todo(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -743,12 +752,10 @@ def _add_cors_headers(response):
     allowed_origins_raw = os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:5500,http://127.0.0.1:5500,http://localhost:5173,http://127.0.0.1:5173")
     allowed_origins = {item.strip() for item in allowed_origins_raw.split(",") if item.strip()}
 
-    if request_origin and (not allowed_origins or request_origin in allowed_origins):
+    if request_origin and request_origin in allowed_origins:
         response.headers["Access-Control-Allow-Origin"] = request_origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
         response.headers["Vary"] = "Origin"
-    else:
-        response.headers["Access-Control-Allow-Origin"] = "*"
 
     response.headers["Access-Control-Allow-Methods"] = "GET,POST,PATCH,DELETE,OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type,Authorization,X-Requested-With"
@@ -756,12 +763,120 @@ def _add_cors_headers(response):
 
 
 @app.route("/api/<path:_path>", methods=["OPTIONS"])
+@app.route("/auth/<path:_path>", methods=["OPTIONS"])
 def options_handler(_path: str):
     return "", 204
 
 
+@app.route("/api/auth/config", methods=["GET"])
+@app.route("/auth/config", methods=["GET"])
+def flask_auth_config():
+    return jsonify(get_auth_config())
+
+
+@app.route("/api/auth/register", methods=["POST"])
+@app.route("/auth/register", methods=["POST"])
+def flask_auth_register():
+    payload = _read_json()
+    try:
+        result = register_local_user(payload.get("email"), payload.get("password"), payload.get("name"))
+        return jsonify(result), 201
+    except AuthError as exc:
+        return _json_error(exc.message, exc.status_code)
+
+
+@app.route("/api/auth/login", methods=["POST"])
+@app.route("/auth/login", methods=["POST"])
+def flask_auth_login():
+    payload = _read_json()
+    try:
+        result = authenticate_local_user(payload.get("email"), payload.get("password"))
+        return jsonify(result), 200
+    except AuthError as exc:
+        return _unauthorized_response(exc.message) if exc.status_code == 401 else _json_error(exc.message, exc.status_code)
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+@app.route("/auth/logout", methods=["POST"])
+def flask_auth_logout():
+    response = make_response(jsonify({"ok": True}), 200)
+    response.headers["Clear-Site-Data"] = '"cookies", "cache"'
+    return response
+
+
+@app.route("/api/auth/me", methods=["GET"])
+@app.route("/auth/me", methods=["GET"])
+def flask_auth_me():
+    token = _extract_bearer_token()
+    if not token:
+        return _unauthorized_response("Missing bearer token")
+    try:
+        auth_user = verify_access_token(token)
+    except AuthError as exc:
+        return _unauthorized_response(exc.message)
+    return jsonify({"user": auth_user.to_dict()})
+
+
+@app.route("/api/auth/msal/login", methods=["GET"])
+@app.route("/auth/msal/login", methods=["GET"])
+def flask_auth_msal_login():
+    default_callback = f"{request.host_url.rstrip('/')}/api/auth/msal/callback"
+    next_path = request.args.get("next", "/login")
+    should_redirect = _is_truthy_env("MSAL_FORCE_REDIRECT") or request.args.get("redirect") == "1"
+    try:
+        auth_url = build_msal_auth_url(default_callback, frontend_redirect=next_path)
+    except AuthError as exc:
+        return _json_error(exc.message, exc.status_code)
+    if should_redirect:
+        return redirect(auth_url, code=302)
+    return jsonify({"authUrl": auth_url})
+
+
+@app.route("/api/auth/msal/callback", methods=["GET"])
+@app.route("/auth/msal/callback", methods=["GET"])
+def flask_auth_msal_callback():
+    error = request.args.get("error")
+    if error:
+        message = request.args.get("error_description") or error
+        return redirect(f"/login#error={quote(message)}", code=302)
+    code = request.args.get("code")
+    if not code:
+        return _json_error("Missing authorization code", 400)
+    default_callback = f"{request.host_url.rstrip('/')}/api/auth/msal/callback"
+    try:
+        auth_payload, frontend_redirect = exchange_msal_code(
+            code=code,
+            state=request.args.get("state"),
+            default_redirect_uri=default_callback,
+        )
+    except AuthError as exc:
+        return _unauthorized_response(exc.message) if exc.status_code == 401 else _json_error(exc.message, exc.status_code)
+    return redirect(f"{frontend_redirect}#access_token={auth_payload['access_token']}", code=302)
+
+
+@app.route("/api/auth/msal/exchange", methods=["POST"])
+@app.route("/auth/msal/exchange", methods=["POST"])
+def flask_auth_msal_exchange():
+    payload = _read_json()
+    default_callback = f"{request.host_url.rstrip('/')}/api/auth/msal/callback"
+    try:
+        result = exchange_msal_direct(
+            code=payload.get("code"),
+            id_token=payload.get("idToken"),
+            redirect_uri=payload.get("redirectUri"),
+            default_redirect_uri=default_callback,
+        )
+        return jsonify(result), 200
+    except AuthError as exc:
+        return _unauthorized_response(exc.message) if exc.status_code == 401 else _json_error(exc.message, exc.status_code)
+
+
 @app.route("/api/ai-config", methods=["GET"])
 def ai_config():
+    _user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
     api_key = _get_ai_api_key()
     provider = _infer_ai_provider(api_key) if api_key else None
     return jsonify({"hasApiKey": bool(api_key), "provider": provider})
@@ -769,6 +884,10 @@ def ai_config():
 
 @app.route("/api/ai-summarize", methods=["POST"])
 def ai_summarize():
+    _user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
     payload = _read_json()
     source_text = str(payload.get("text") or "").strip()
     ratio_percent = payload.get("ratioPercent", 25)
@@ -864,13 +983,16 @@ def ai_summarize():
 
 @app.route("/api/cipher", methods=["POST"])
 def cipher_command_center():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
     payload = _read_json()
     message_text = str(payload.get("message") or payload.get("text") or "").strip()
     if not message_text:
         return _json_error("message is required", 400)
 
     api_key = _get_ai_api_key()
-    user_id, _user_error = _get_request_user_id(required=False)
     task_context = _extract_task_context_text(payload)
     message_with_context = message_text
     if task_context:
@@ -1083,6 +1205,10 @@ def cipher_command_center():
 
 @app.route("/api/cipher/intent", methods=["POST"])
 def cipher_intent():
+    _user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
     payload = _read_json()
     message_text = str(payload.get("message") or payload.get("text") or "").strip()
     if not message_text:
@@ -1116,7 +1242,7 @@ def cipher_intent():
 def create_focus_session():
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
+        return _unauthorized_response(user_error)
 
     payload = _read_json()
     required = ["startedAt", "endedAt", "sessionMs", "focusMs", "focusRate", "distractionCount"]
@@ -1184,7 +1310,7 @@ def create_focus_session():
 def list_focus_sessions():
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
+        return _unauthorized_response(user_error)
 
     from_date = (request.args.get("from") or "").strip()
     to_date = (request.args.get("to") or "").strip()
@@ -1231,7 +1357,7 @@ def list_focus_sessions():
 def delete_focus_sessions():
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
+        return _unauthorized_response(user_error)
 
     try:
         with database_session() as db:
@@ -1245,9 +1371,7 @@ def delete_focus_sessions():
 def developer_velocity():
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
-    if not user_id:
-        return _json_error("Unable to resolve user context", 400)
+        return _unauthorized_response(user_error)
 
     try:
         with database_session() as db:
@@ -1305,7 +1429,7 @@ def developer_velocity():
 def list_todos():
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
+        return _unauthorized_response(user_error)
 
     try:
         with database_session() as db:
@@ -1324,7 +1448,7 @@ def list_todos():
 def create_todo():
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
+        return _unauthorized_response(user_error)
 
     payload = _read_json()
     title = str(payload.get("title", "")).strip()
@@ -1364,7 +1488,7 @@ def create_todo():
 def update_todo(todo_id: int):
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
+        return _unauthorized_response(user_error)
 
     payload = _read_json()
     if "title" not in payload and "isDone" not in payload and "dueDate" not in payload:
@@ -1411,7 +1535,7 @@ def update_todo(todo_id: int):
 def delete_todo(todo_id: int):
     user_id, user_error = _get_request_user_id()
     if user_error:
-        return _json_error("Unauthorized", 401, {"reason": user_error})
+        return _unauthorized_response(user_error)
 
     try:
         with database_session() as db:

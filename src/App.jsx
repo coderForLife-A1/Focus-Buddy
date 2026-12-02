@@ -1,6 +1,8 @@
 import { useEffect, Suspense, lazy } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import TopNav from "./components/TopNav";
+import RequireAuth from "./components/RequireAuth";
+import { AuthProvider, useAuth } from "./context/AuthContext";
 import { resetScramblePlayed } from "./lib/scramble";
 
 const Dashboard = lazy(() => import("./components/Dashboard"));
@@ -18,13 +20,27 @@ function ResetIntroRoute() {
   useEffect(() => {
     resetScramblePlayed();
     const timeout = window.setTimeout(() => {
-      navigate("/", { replace: true });
+      navigate("/dashboard", { replace: true });
     }, 200);
 
     return () => window.clearTimeout(timeout);
   }, [navigate]);
 
-  return <Navigate to="/" replace />;
+  return <Navigate to="/dashboard" replace />;
+}
+
+function RootRedirect() {
+  const { isAuthenticated, isChecking } = useAuth();
+
+  if (isChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0a0a0c] px-6 text-sm text-zinc-400">
+        Verifying session...
+      </div>
+    );
+  }
+
+  return <Navigate to={isAuthenticated ? "/dashboard" : "/login"} replace />;
 }
 
 export default function App() {
@@ -45,7 +61,9 @@ export default function App() {
 
   return (
     <BrowserRouter>
-      <AppShell />
+      <AuthProvider>
+        <AppShell />
+      </AuthProvider>
     </BrowserRouter>
   );
 }
@@ -62,16 +80,73 @@ function AppShell() {
         }
       >
         <Routes>
-          <Route path="/" element={<Navigate to="/login" replace />} />
-          <Route path="/dashboard" element={<Dashboard />} />
-          <Route path="/velocity" element={<VelocityDashboard />} />
-          <Route path="/todo" element={<TodoPage />} />
-          <Route path="/history" element={<HistoryPage />} />
-          <Route path="/calendar" element={<CalendarPage />} />
-          <Route path="/summarizer" element={<SummarizerPage />} />
-          <Route path="/contact" element={<ContactPage />} />
+          <Route path="/" element={<RootRedirect />} />
           <Route path="/login" element={<LoginPage />} />
-          <Route path="/reset-intro" element={<ResetIntroRoute />} />
+          <Route
+            path="/dashboard"
+            element={
+              <RequireAuth>
+                <Dashboard />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/velocity"
+            element={
+              <RequireAuth>
+                <VelocityDashboard />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/todo"
+            element={
+              <RequireAuth>
+                <TodoPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/history"
+            element={
+              <RequireAuth>
+                <HistoryPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/calendar"
+            element={
+              <RequireAuth>
+                <CalendarPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/summarizer"
+            element={
+              <RequireAuth>
+                <SummarizerPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/contact"
+            element={
+              <RequireAuth>
+                <ContactPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/reset-intro"
+            element={
+              <RequireAuth>
+                <ResetIntroRoute />
+              </RequireAuth>
+            }
+          />
+          <Route path="*" element={<RootRedirect />} />
         </Routes>
       </Suspense>
     </>

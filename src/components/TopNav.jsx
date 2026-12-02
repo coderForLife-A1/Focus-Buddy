@@ -1,4 +1,5 @@
-import { NavLink } from "react-router-dom";
+import { NavLink, useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 import TextScramble from "./TextScramble";
 
 const tabs = [
@@ -12,8 +13,20 @@ const tabs = [
 ];
 
 export default function TopNav() {
+  const { isAuthenticated, user, logout } = useAuth();
+  const navigate = useNavigate();
+
+  if (!isAuthenticated) {
+    return null;
+  }
+
+  const handleLogout = async () => {
+    await logout();
+    navigate("/login", { replace: true });
+  };
+
   return (
-    <nav className="mx-auto mb-4 flex w-full max-w-7xl items-center justify-between px-4 pt-4 md:px-8">
+    <nav className="mx-auto mb-4 flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-4 pt-4 md:px-8">
       <div className="flex flex-wrap gap-2">
         {tabs.map((tab) => (
           <NavLink
@@ -31,6 +44,19 @@ export default function TopNav() {
             <TextScramble text={tab.label.toUpperCase()} />
           </NavLink>
         ))}
+      </div>
+
+      <div className="flex items-center gap-3">
+        <span className="max-w-[220px] truncate text-xs text-zinc-400" title={user?.email || user?.id || ""}>
+          {user?.email || user?.name || user?.id}
+        </span>
+        <button
+          type="button"
+          onClick={handleLogout}
+          className="rounded-full border border-white/15 bg-white/5 px-3.5 py-1.5 text-xs uppercase tracking-[0.14em] text-zinc-200 transition hover:border-rose-300/50 hover:bg-rose-400/10 hover:text-rose-200"
+        >
+          Sign out
+        </button>
       </div>
     </nav>
   );

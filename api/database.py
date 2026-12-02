@@ -53,8 +53,15 @@ class Base(DeclarativeBase):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (Index("ix_users_email", "email", unique=True),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
+    email: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    password_hash: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    auth_provider: Mapped[str] = mapped_column(String, nullable=False, default="local")
+    created_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    updated_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 
 
 class FocusSession(Base):
@@ -213,6 +220,25 @@ def _migrate_user_scoped_table(connection, table_name: str) -> None:
     connection.exec_driver_sql(f"ALTER TABLE {table_name}__new RENAME TO {table_name}")
 
 
+def _migrate_users_table(connection) -> None:
+    inspector = inspect(connection)
+    if "users" not in inspector.get_table_names():
+        return
+
+    existing_columns = {column["name"] for column in inspector.get_columns("users")}
+    migrations = [
+        ("email", "TEXT"),
+        ("name", "TEXT"),
+        ("password_hash", "TEXT"),
+        ("auth_provider", "TEXT NOT NULL DEFAULT 'local'"),
+        ("created_at", "TEXT"),
+        ("updated_at", "TEXT"),
+    ]
+    for column_name, column_def in migrations:
+        if column_name not in existing_columns:
+            connection.exec_driver_sql(f"ALTER TABLE users ADD COLUMN {column_name} {column_def}")
+
+
 def initialize_database(database_engine: Engine = engine) -> None:
     engine_key = id(database_engine)
     with _initialization_lock:
@@ -221,8 +247,9 @@ def initialize_database(database_engine: Engine = engine) -> None:
 
         Base.metadata.create_all(database_engine)
         with database_engine.begin() as connection:
+            _migrate_users_table(connection)
             connection.exec_driver_sql(
-                "INSERT OR IGNORE INTO users (id) VALUES ('legacy')"
+                "INSERT OR IGNORE INTO users (id, auth_provider) VALUES ('legacy', 'legacy')"
             )
             _migrate_user_scoped_table(connection, "focus_sessions")
             _migrate_user_scoped_table(connection, "todos")
@@ -247,10 +274,34 @@ def database_session() -> Iterator[Session]:
         session.close()
 
 
-def ensure_user(user_id: str) -> None:
+def ensure_user(
+    user_id: str,
+    *,
+    email: Optional[str] = None,
+    name: Optional[str] = None,
+    auth_provider: Optional[str] = None,
+) -> User:
     with database_session() as db:
-        if db.get(User, user_id) is None:
-            db.add(User(id=user_id))
+        user = db.get(User, user_id)
+        if user is None:
+            user = User(
+                id=user_id,
+                email=email,
+                name=name,
+                auth_provider=auth_provider or "local",
+            )
+            db.add(user)
+            db.flush()
+            return user
+
+        if email and not user.email:
+            user.email = email
+        if name and not user.name:
+            user.name = name
+        if auth_provider and not user.auth_provider:
+            user.auth_provider = auth_provider
+        db.flush()
+        return user
 
 
 def check_database() -> None:
