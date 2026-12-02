@@ -65,6 +65,9 @@ credentials.*
 # ========================
 *.sqlite
 *.sqlite3
+api/focusbuddy.db
+api/focusbuddy.db-shm
+api/focusbuddy.db-wal
 *.db
 *.db-shm
 *.db-wal
