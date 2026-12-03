@@ -1,140 +1,125 @@
-# FocusBuddy
+# Focus Buddy
 
-FocusBuddy is a productivity web app with a static frontend and a Python API backend.
+Focus Buddy is a productivity workspace for focused work, task planning, and personal progress tracking. Its Cipher command assistant brings timer controls and AI-powered help into a single dashboard.
 
-## Current Stack
+## What You Can Do
 
-- Frontend: React + Vite + Tailwind (`src/`)
-- Backend: FastAPI entrypoint in `api/main.py`, with existing Flask routes mounted for compatibility
-- Database: local SQLite database managed by SQLAlchemy
-- Deployment routing: `vercel.json` routes `/api/*` to `api/index.py` and serves SPA from `dist/`
+- **Focus with Cipher:** use a built-in focus timer, enter commands, or enable supported browser speech recognition and say “Hey Cipher.”
+- **Plan your work:** create, edit, complete, and schedule tasks with optional due dates.
+- **Review your progress:** browse focus-session history and view task and focus-time trends in the Velocity dashboard.
+- **Keep a calendar:** see task activity alongside Indian public holidays.
+- **Summarize documents:** paste text or upload a PDF or text file, adjust summary length, then copy or download the result as a PDF.
+- **Manage your account:** register and sign in with local credentials; Microsoft sign-in can be enabled by configuring MSAL.
 
-## Project Structure
+## Technology
 
-```
-Focus Buddy/
-├── src/
-│   ├── App.jsx
-│   ├── main.jsx
-│   ├── index.css
-│   └── components/
-│       └── Dashboard.jsx
-├── api/
-│   ├── .env
-│   ├── index.py
-│   ├── main.py
-│   ├── database.py
-│   ├── requirements.txt
-│   └── schema.sql
-├── frontend/
-│   ├── index.html
-│   ├── todo.html
-│   ├── history.html
-│   ├── calendar.html
-│   └── ai_summarizer.html
-├── index.html
-├── package.json
-├── vite.config.js
-├── tailwind.config.js
-├── postcss.config.js
-├── vercel.json
-├── LICENSE
-└── readme.md
-```
+- **Frontend:** React 18, React Router, Vite, Tailwind CSS
+- **Backend:** FastAPI application with the Flask API mounted for shared route handling
+- **Persistence:** SQLite managed with SQLAlchemy; database tables are initialized and migrated automatically
+- **AI:** OpenRouter for Cipher and generated summaries, with an extractive local fallback for summaries
+- **Deployment:** Vercel routing is configured in `vercel.json`
 
-## Features
+## Getting Started
 
-- Focus dashboard with Cipher command routing
-- Hey Cipher wake-word voice listening in the dashboard
-- Focus history analytics (React route)
-- Todo management with due dates (React route)
-- Calendar view with holiday overlay (React route)
-- AI summarizer with provider inference and local fallback (React route)
+### Requirements
 
-## API Routes
+- Node.js 18 or later and npm
+- Python 3.10 or later
 
-All backend routes are exposed under `/api`:
+### Install and run
 
-- OPTIONS `/api/<path>`
-- GET `/api/health`
-- GET `/api/ai-config`
-- POST `/api/ai-summarize`
-- POST `/api/cipher`
-- POST `/api/cipher/intent` (intent classification via `meta-llama/llama-3.1-8b-instruct:free`)
-- GET `/api/focus-sessions`
-- POST `/api/focus-sessions`
-- DELETE `/api/focus-sessions`
-- GET `/api/todos`
-- POST `/api/todos`
-- PATCH `/api/todos/{id}`
-- DELETE `/api/todos/{id}`
-- GET `/api/tasks` (alias of todos)
-- POST `/api/tasks` (alias of todos)
-- PATCH `/api/tasks/{id}` (alias of todos)
-- DELETE `/api/tasks/{id}` (alias of todos)
+1. Install the Python dependencies:
 
-## Environment Variables
+   ```bash
+   python -m pip install -r api/requirements.txt
+   ```
 
-The SQLite database is created and migrated automatically. Optionally set `FOCUSBUDDY_DB_PATH` in `api/.env` to choose another database file.
+2. Create the backend environment file:
 
-Optional variables:
+   ```bash
+   cp api/.env.example api/.env
+   ```
 
-- `OPENROUTER_API_KEY`
-- `AI_PROVIDER` (`openrouter`)
-- `FLASK_SECRET_KEY` or `SESSION_SECRET` (strongly recommended for stable app sessions)
-- `CORS_ALLOW_ORIGINS` (comma-separated, for example `http://localhost:5500`)
-- `PORT` (default `5000`, used by the legacy Flask entrypoint)
+   Configure the values described below as needed. A strong, persistent `JWT_SECRET_KEY` is recommended, especially for deployments.
 
-`api/schema.sql` documents the SQLite schema. Existing local session and task tables are migrated automatically; rows without an owner are assigned to the `legacy` user.
-The current login is a local demo gate, not account authentication. API data is isolated by a signed, cookie-backed guest ID; bearer-token authentication is not enabled.
+3. Start the API from the repository root:
 
-## Local Development
+   ```bash
+   python -m uvicorn api.main:app --reload
+   ```
 
-1. Install backend dependencies:
+   The API is available at `http://127.0.0.1:8000`.
 
-```bash
-python -m pip install -r api/requirements.txt
-```
+4. In a separate terminal, install frontend dependencies and start Vite:
 
-2. Start backend API:
+   ```bash
+   npm ci
+   npm run dev
+   ```
 
-```bash
-python -m uvicorn api.main:app --reload
-```
+5. Open `http://localhost:5173`. Vite proxies `/api` requests to the local backend.
 
-3. Install frontend dependencies:
+## Configuration
+
+`api/.env.example` lists the supported backend settings:
+
+| Variable | Purpose |
+| --- | --- |
+| `JWT_SECRET_KEY` | Secret used to sign access tokens. Set a long, random value for a stable secret across restarts and deployments. |
+| `JWT_EXPIRES_SECONDS` | Access-token lifetime in seconds. Defaults to `43200` (12 hours). |
+| `FOCUSBUDDY_DB_PATH` | Optional SQLite database path. By default, the database is stored at `api/focusbuddy.db`. |
+| `OPENROUTER_API_KEY` | Optional API key for AI-generated Cipher replies and summaries. Without it, summaries use a local extractive fallback. |
+| `CORS_ALLOW_ORIGINS` | Optional comma-separated list of allowed browser origins. Local Vite origins are allowed by default. |
+| `MSAL_CLIENT_ID` | Optional Microsoft application client ID. Configure this together with the client secret to enable Microsoft sign-in. |
+| `MSAL_CLIENT_SECRET` | Optional Microsoft application client secret. |
+| `MSAL_TENANT_ID` | Microsoft tenant ID; defaults to `common`. |
+| `MSAL_REDIRECT_URI` | Optional Microsoft sign-in callback URI. |
+
+Local email-and-password authentication works without Microsoft configuration. Keep secrets in `api/.env` and do not commit them.
+
+## API Overview
+
+The local FastAPI server and Vercel Flask entry point expose the following routes:
+
+| Area | Routes |
+| --- | --- |
+| Health | `GET /api/health` |
+| Authentication | `GET /api/auth/config`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
+| Microsoft sign-in | `GET /api/auth/msal/login`, `GET /api/auth/msal/callback`, `POST /api/auth/msal/exchange` |
+| Cipher and AI | `GET /api/ai-config`, `POST /api/ai-summarize`, `POST /api/cipher`, `POST /api/cipher/intent` |
+| Focus and insights | `GET`, `POST`, and `DELETE /api/focus-sessions`; `GET /api/velocity` |
+| Tasks | `GET` and `POST /api/todos`; `PATCH` and `DELETE /api/todos/{id}` |
+| Task aliases | `GET` and `POST /api/tasks`; `PATCH` and `DELETE /api/tasks/{id}` |
+
+Authenticated API requests use bearer tokens. Task and focus-session data is scoped to the signed-in account.
+
+## Tests and Build
+
+Run the backend tests:
 
 ```bash
-npm install
+python -m unittest discover -s api -p 'test_*.py'
 ```
 
-4. Start Vite frontend:
+Create a production frontend build:
 
 ```bash
-npm run dev
+npm run build
 ```
 
-5. Open app:
+## Project Layout
 
 ```text
-http://localhost:5173
+src/
+  components/       Shared UI and dashboards
+  context/          Authentication state
+  lib/              API and authentication helpers
+  pages/            Login and productivity pages
+api/
+  auth.py           Local and Microsoft authentication
+  database.py       SQLite models, setup, and migrations
+  index.py          Flask API routes
+  main.py           FastAPI server and Flask integration
+  schema.sql        Database schema reference
+  test_*.py         Backend tests
 ```
-
-## Troubleshooting
-
-- API health check:
-
-```bash
-curl http://127.0.0.1:8000/health
-```
-
-The health endpoint runs `SELECT 1` and verifies the required SQLite tables, returning HTTP 503 with error details when the check fails.
-
-- Database route checks:
-
-```bash
-curl http://127.0.0.1:8000/api/todos
-curl http://127.0.0.1:8000/api/focus-sessions
-```
-
-If both routes return JSON (not 500 errors), database connectivity and schema are configured correctly.
