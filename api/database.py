@@ -1,6 +1,7 @@
 import os
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -85,6 +86,19 @@ class FocusSession(Base):
     focus_rate: Mapped[float] = mapped_column(Float, nullable=False)
     distraction_count: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class FocusCalibration(Base):
+    __tablename__ = "focus_calibrations"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    neutral_ear: Mapped[float] = mapped_column(Float, nullable=False)
+    neutral_pitch: Mapped[float] = mapped_column(Float, nullable=False)
+    neutral_yaw: Mapped[float] = mapped_column(Float, nullable=False)
+    neutral_roll: Mapped[float] = mapped_column(Float, nullable=False)
+    calibrated_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
 class Todo(Base):
@@ -304,6 +318,53 @@ def ensure_user(
         return user
 
 
+def save_focus_calibration(
+    user_id: str,
+    *,
+    neutral_ear: float,
+    neutral_pitch: float,
+    neutral_yaw: float,
+    neutral_roll: float,
+) -> dict[str, float | str]:
+    with database_session() as db:
+        if db.get(User, user_id) is None:
+            raise ValueError(f"Cannot save focus calibration for unknown user: {user_id}")
+
+        calibration = db.get(FocusCalibration, user_id)
+        if calibration is None:
+            calibration = FocusCalibration(user_id=user_id)
+            db.add(calibration)
+        calibration.neutral_ear = neutral_ear
+        calibration.neutral_pitch = neutral_pitch
+        calibration.neutral_yaw = neutral_yaw
+        calibration.neutral_roll = neutral_roll
+        calibration.calibrated_at = datetime.now(timezone.utc).isoformat()
+        db.flush()
+        return {
+            "user_id": calibration.user_id,
+            "neutral_ear": calibration.neutral_ear,
+            "neutral_pitch": calibration.neutral_pitch,
+            "neutral_yaw": calibration.neutral_yaw,
+            "neutral_roll": calibration.neutral_roll,
+            "calibrated_at": calibration.calibrated_at,
+        }
+
+
+def get_focus_calibration(user_id: str) -> Optional[dict[str, float | str]]:
+    with database_session() as db:
+        calibration = db.get(FocusCalibration, user_id)
+        if calibration is None:
+            return None
+        return {
+            "user_id": calibration.user_id,
+            "neutral_ear": calibration.neutral_ear,
+            "neutral_pitch": calibration.neutral_pitch,
+            "neutral_yaw": calibration.neutral_yaw,
+            "neutral_roll": calibration.neutral_roll,
+            "calibrated_at": calibration.calibrated_at,
+        }
+
+
 def check_database() -> None:
     with engine.connect() as connection:
         connection.execute(select(text("1"))).scalar_one()
@@ -311,6 +372,7 @@ def check_database() -> None:
         required_tables = {
             "users",
             "focus_sessions",
+            "focus_calibrations",
             "todos",
             "calendar_events",
             "summaries",
