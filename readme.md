@@ -16,6 +16,7 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 - **Frontend:** React 18, React Router, Vite, Tailwind CSS
 - **Backend:** FastAPI application with the Flask API mounted for shared route handling
 - **Persistence:** SQLite managed with SQLAlchemy; database tables are initialized and migrated automatically
+- **Local focus monitoring:** OpenCV and MediaPipe Face Mesh with EAR, head-pose/gaze classification, fixed-size NumPy buffers, and per-user calibration stored in SQLite
 - **AI:** OpenRouter for Cipher and generated summaries, with an extractive local fallback for summaries
 - **Deployment:** Vercel routing is configured in `vercel.json`
 
@@ -24,7 +25,7 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 ### Requirements
 
 - Node.js 18 or later and npm
-- Python 3.10 or later
+- Python 3.10-3.12 (required by the local MediaPipe Face Mesh runtime)
 
 ### Install and run
 
@@ -33,6 +34,12 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
    ```bash
    python -m pip install -r api/requirements.txt
    ```
+
+   The local camera monitor is available from `api.focus_monitor.FocusMonitor`. It opens
+   MediaPipe Face Mesh when constructed without a detector; tests can inject a detector
+   or call `process_landmarks` directly without webcam access. Start per-user baseline
+   capture with `start_calibration(user_id)` and keep a neutral face in view for five
+   seconds. Use `close()` (or a context manager) to release the Face Mesh instance.
 
 2. Create the backend environment file:
 
@@ -118,8 +125,9 @@ src/
 api/
   auth.py           Local and Microsoft authentication
   database.py       SQLite models, setup, and migrations
+  focus_monitor.py  Local OpenCV/MediaPipe focus engine and calibration
   index.py          Flask API routes
   main.py           FastAPI server and Flask integration
   schema.sql        Database schema reference
-  test_*.py         Backend tests
+  test_*.py         Backend tests, including headless focus-monitor tests
 ```

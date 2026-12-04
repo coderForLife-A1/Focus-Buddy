@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS focus_sessions (
   UNIQUE (user_id, client_session_id)
 );
 
+CREATE TABLE IF NOT EXISTS focus_calibrations (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  neutral_ear REAL NOT NULL,
+  neutral_pitch REAL NOT NULL,
+  neutral_yaw REAL NOT NULL,
+  neutral_roll REAL NOT NULL,
+  calibrated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS todos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
