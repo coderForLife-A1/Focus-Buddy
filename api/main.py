@@ -1,12 +1,23 @@
+import base64
+import hashlib
+import hmac
 import logging
+import math
 import os
+import secrets
+import threading
+import time
+import uuid
 from contextlib import asynccontextmanager
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Dict, Optional
 
-from fastapi import Depends, FastAPI, Query, Request
+import cv2
+import numpy as np
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.wsgi import WSGIMiddleware
 
 from api.auth import (
@@ -20,11 +31,27 @@ from api.auth import (
     get_current_user,
     register_local_user,
 )
-from api.database import check_database, initialize_database
+from api.database import (
+    FocusRun,
+    FocusSession,
+    FocusSessionEvent,
+    FocusTelemetry,
+    check_database,
+    database_session,
+    initialize_database,
+)
+from api.focus_monitor import FocusMonitor, FocusState
 from api.index import app as flask_app
 
 
 logger = logging.getLogger(__name__)
+
+CALIBRATION_SECONDS = 5.0
+HEARTBEAT_TIMEOUT_SECONDS = 12.0
+FROZEN_FRAME_VARIANCE = 0.1
+FROZEN_FRAME_LIMIT = 8
+SESSION_LOCK = threading.RLock()
+ACTIVE_SESSIONS: Dict[str, dict] = {}
 
 
 class RegisterPayload(BaseModel):
@@ -42,6 +69,90 @@ class MsalExchangePayload(BaseModel):
     code: Optional[str] = None
     idToken: Optional[str] = None
     redirectUri: Optional[str] = None
+
+
+class FramePayload(BaseModel):
+    image: str = Field(min_length=1, max_length=3_000_000)
+
+
+class TelemetryPayload(BaseModel):
+    sequence: int
+    focus_score: float
+    ear_average: float
+    distraction_count: int
+    state: str
+    signature: str
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def telemetry_signing_bytes(payload: TelemetryPayload) -> bytes:
+    canonical = (
+        f"{payload.sequence}|{payload.focus_score:.2f}|{payload.ear_average:.5f}|"
+        f"{payload.distraction_count}|{payload.state}"
+    )
+    return canonical.encode("utf-8")
+
+
+def _record_event(db, run_id: str, user_id: str, event_type: str, details: Optional[str] = None):
+    db.add(
+        FocusSessionEvent(
+            run_id=run_id,
+            user_id=user_id,
+            event_type=event_type,
+            details=details,
+            occurred_at=_utc_now_iso(),
+        )
+    )
+
+
+def _transition(db, run: FocusRun, next_state: str, details: Optional[str] = None):
+    if run.state == next_state:
+        return
+    previous_state = run.state
+    run.state = next_state
+    _record_event(db, run.id, run.user_id, "STATE_CHANGE", f"{previous_state}->{next_state}" + (
+        f": {details}" if details else ""
+    ))
+
+
+def _mark_tampered(db, run: FocusRun, runtime: dict, reason: str):
+    if run.state == "COMPLETED":
+        return
+    if run.state != "TAMPERED":
+        _transition(db, run, "TAMPERED", reason)
+        _record_event(db, run.id, run.user_id, "TAMPERED", reason)
+    runtime["tamper_reason"] = reason
+
+
+def _owned_run(db, run_id: str, user_id: str) -> FocusRun:
+    run = db.get(FocusRun, run_id)
+    if run is None or run.user_id != user_id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    return run
+
+
+def _check_heartbeat(db, run: FocusRun, runtime: dict, now: float) -> bool:
+    if run.state == "ACTIVE" and now - runtime["last_activity_monotonic"] > HEARTBEAT_TIMEOUT_SECONDS:
+        _mark_tampered(db, run, runtime, "heartbeat_timeout")
+        return False
+    return run.state not in {"TAMPERED", "COMPLETED"}
+
+
+def _session_response(run: FocusRun, runtime: Optional[dict] = None) -> dict:
+    return {
+        "session_id": run.id,
+        "state": run.state,
+        "started_at": run.started_at,
+        "ended_at": run.ended_at,
+        "focus_score": run.focus_score,
+        "ear_average": run.ear_average,
+        "distraction_count": run.distraction_count,
+        "frame_count": run.frame_count,
+        "tamper_reason": (runtime or {}).get("tamper_reason"),
+    }
 
 
 @asynccontextmanager
@@ -192,6 +303,295 @@ def auth_msal_exchange(request: Request, payload: MsalExchangePayload):
         return JSONResponse(status_code=200, content=result)
     except AuthError as exc:
         return _auth_error_response(exc)
+
+
+@app.post("/api/sessions/start", status_code=201)
+def start_focus_run(current_user: AuthenticatedUser = Depends(get_current_user)):
+    run_id = str(uuid.uuid4())
+    secret = secrets.token_urlsafe(32)
+    started_at = _utc_now_iso()
+    try:
+        monitor = FocusMonitor()
+    except Exception as exc:
+        logger.exception("Could not initialize focus monitor")
+        raise HTTPException(status_code=503, detail="Focus monitor is unavailable") from exc
+
+    run = FocusRun(
+        id=run_id,
+        user_id=current_user.user_id,
+        state="CALIBRATING",
+        started_at=started_at,
+    )
+    try:
+        with database_session() as db:
+            db.add(run)
+            _record_event(db, run_id, current_user.user_id, "STATE_CHANGE", "IDLE->CALIBRATING")
+    except Exception:
+        monitor.close()
+        logger.exception("Could not create focus session")
+        raise HTTPException(status_code=500, detail="Could not create focus session")
+
+    now = time.monotonic()
+    with SESSION_LOCK:
+        ACTIVE_SESSIONS[run_id] = {
+            "user_id": current_user.user_id,
+            "secret": secret,
+            "monitor": monitor,
+            "started_monotonic": now,
+            "last_activity_monotonic": now,
+            "low_variance_frames": 0,
+            "tamper_reason": None,
+        }
+    return {
+        **_session_response(run),
+        "secret": secret,
+        "heartbeat_interval_seconds": 5,
+    }
+
+
+@app.post("/api/sessions/{run_id}/frame")
+def process_focus_frame(
+    run_id: str,
+    payload: FramePayload,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    runtime = ACTIVE_SESSIONS.get(run_id)
+    if runtime is None or runtime["user_id"] != current_user.user_id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    encoded = payload.image.partition(",")[2] if "," in payload.image else payload.image
+    try:
+        image_bytes = base64.b64decode(encoded, validate=True)
+        frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except (ValueError, cv2.error) as exc:
+        raise HTTPException(status_code=400, detail="Invalid camera frame") from exc
+    if frame is None or frame.size == 0:
+        raise HTTPException(status_code=400, detail="Invalid camera frame")
+
+    now = time.monotonic()
+    with SESSION_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            if not _check_heartbeat(db, run, runtime, now):
+                return {**_session_response(run, runtime), "focus_state": "ABSENT"}
+            if run.state == "PAUSED":
+                raise HTTPException(status_code=409, detail="Focus session is paused")
+            if now - runtime["started_monotonic"] >= CALIBRATION_SECONDS and run.state == "CALIBRATING":
+                _transition(db, run, "ACTIVE")
+
+            try:
+                result = runtime["monitor"].process_frame(frame, timestamp=now)
+            except Exception:
+                logger.exception("Focus monitor failed while processing a frame")
+                raise HTTPException(status_code=500, detail="Focus monitor failed to process frame")
+
+            variance = float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).var())
+            if run.state == "ACTIVE":
+                runtime["low_variance_frames"] = (
+                    runtime["low_variance_frames"] + 1 if variance <= FROZEN_FRAME_VARIANCE else 0
+                )
+                if runtime["low_variance_frames"] >= FROZEN_FRAME_LIMIT:
+                    _mark_tampered(db, run, runtime, "frozen_or_covered_camera")
+
+            run.frame_count += 1
+            if result.state is FocusState.FOCUSED:
+                run.focused_frame_count += 1
+            run.last_heartbeat_at = _utc_now_iso()
+            runtime["last_activity_monotonic"] = now
+
+            ear_values = [value for value in (result.ear_left, result.ear_right) if value is not None]
+            ear_average = sum(ear_values) / len(ear_values) if ear_values else None
+            return {
+                **_session_response(run, runtime),
+                "focus_state": result.state.value,
+                "ear_average": ear_average,
+                "frame_variance": variance,
+            }
+
+
+@app.post("/api/sessions/{run_id}/telemetry")
+def accept_focus_telemetry(
+    run_id: str,
+    payload: TelemetryPayload,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    runtime = ACTIVE_SESSIONS.get(run_id)
+    if runtime is None or runtime["user_id"] != current_user.user_id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    if (
+        not math.isfinite(payload.focus_score)
+        or not 0 <= payload.focus_score <= 100
+        or not math.isfinite(payload.ear_average)
+        or not 0 <= payload.ear_average <= 1
+        or payload.distraction_count < 0
+        or payload.state not in {state.value for state in FocusState}
+    ):
+        raise HTTPException(status_code=422, detail="Invalid focus telemetry metrics")
+
+    signature = hmac.new(
+        runtime["secret"].encode("utf-8"),
+        telemetry_signing_bytes(payload),
+        hashlib.sha256,
+    ).hexdigest()
+    now = time.monotonic()
+    rejection: Optional[tuple[int, str]] = None
+    response = None
+    with SESSION_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            if not hmac.compare_digest(signature, payload.signature.lower()):
+                _mark_tampered(db, run, runtime, "invalid_telemetry_signature")
+                rejection = (401, "Invalid telemetry signature")
+            elif payload.sequence != run.sequence + 1:
+                _mark_tampered(db, run, runtime, "invalid_telemetry_sequence")
+                rejection = (409, "Telemetry sequence is not monotonic")
+            elif not _check_heartbeat(db, run, runtime, now):
+                rejection = (409, "Focus session is tampered or completed")
+            elif run.state == "PAUSED":
+                rejection = (409, "Focus session is paused")
+            else:
+                if now - runtime["started_monotonic"] >= CALIBRATION_SECONDS and run.state == "CALIBRATING":
+                    _transition(db, run, "ACTIVE")
+
+                run.sequence = payload.sequence
+                run.focus_score = payload.focus_score
+                run.ear_average = payload.ear_average
+                run.distraction_count += payload.distraction_count
+                run.last_heartbeat_at = _utc_now_iso()
+                runtime["last_activity_monotonic"] = now
+                db.add(
+                    FocusTelemetry(
+                        user_id=current_user.user_id,
+                        run_id=run_id,
+                        sequence=payload.sequence,
+                        focus_score=payload.focus_score,
+                        ear_average=payload.ear_average,
+                        distraction_count=payload.distraction_count,
+                        state=payload.state,
+                        received_at=run.last_heartbeat_at,
+                    )
+                )
+                response = _session_response(run, runtime)
+    if rejection:
+        raise HTTPException(status_code=rejection[0], detail=rejection[1])
+    return response
+
+
+@app.get("/api/sessions/{run_id}")
+def get_focus_run(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    runtime = ACTIVE_SESSIONS.get(run_id)
+    if runtime is not None and runtime["user_id"] != current_user.user_id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    with SESSION_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            if runtime is not None:
+                _check_heartbeat(db, run, runtime, time.monotonic())
+            events = db.query(FocusSessionEvent).filter_by(
+                user_id=current_user.user_id, run_id=run_id
+            ).order_by(FocusSessionEvent.id).all()
+            response = _session_response(run, runtime)
+            response["events"] = [
+                {
+                    "event_type": event.event_type,
+                    "details": event.details,
+                    "occurred_at": event.occurred_at,
+                }
+                for event in events
+            ]
+            return response
+
+
+@app.post("/api/sessions/{run_id}/pause")
+def pause_focus_run(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    runtime = ACTIVE_SESSIONS.get(run_id)
+    if runtime is None or runtime["user_id"] != current_user.user_id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    with SESSION_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            if run.state not in {"ACTIVE", "CALIBRATING"}:
+                raise HTTPException(status_code=409, detail="Focus session cannot be paused")
+            _transition(db, run, "PAUSED")
+            runtime["last_activity_monotonic"] = time.monotonic()
+            return _session_response(run, runtime)
+
+
+@app.post("/api/sessions/{run_id}/resume")
+def resume_focus_run(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    runtime = ACTIVE_SESSIONS.get(run_id)
+    if runtime is None or runtime["user_id"] != current_user.user_id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    with SESSION_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            if run.state != "PAUSED":
+                raise HTTPException(status_code=409, detail="Focus session is not paused")
+            _transition(db, run, "ACTIVE")
+            runtime["last_activity_monotonic"] = time.monotonic()
+            return _session_response(run, runtime)
+
+
+@app.post("/api/sessions/{run_id}/complete")
+def complete_focus_run(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    runtime = ACTIVE_SESSIONS.get(run_id)
+    if runtime is None or runtime["user_id"] != current_user.user_id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    with SESSION_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            if run.state == "COMPLETED":
+                return _session_response(run, runtime)
+            _check_heartbeat(db, run, runtime, time.monotonic())
+            ended_at = _utc_now_iso()
+            session_ms = max(
+                0,
+                int((datetime.fromisoformat(ended_at) - datetime.fromisoformat(run.started_at)).total_seconds() * 1000),
+            )
+            telemetry_count = db.query(FocusTelemetry).filter_by(run_id=run_id).count()
+            if telemetry_count:
+                focus_rate = min(100.0, max(0.0, run.focus_score))
+            else:
+                focus_rate = (
+                    100.0 * run.focused_frame_count / run.frame_count if run.frame_count else 0.0
+                )
+            focus_ms = min(session_ms, round(session_ms * focus_rate / 100.0))
+            saved_session = FocusSession(
+                user_id=current_user.user_id,
+                client_session_id=run_id,
+                started_at=run.started_at,
+                ended_at=ended_at,
+                session_ms=session_ms,
+                focus_ms=focus_ms,
+                focus_rate=focus_rate,
+                distraction_count=run.distraction_count,
+                created_at=ended_at,
+            )
+            db.add(saved_session)
+            run.ended_at = ended_at
+            _transition(db, run, "COMPLETED")
+            result = _session_response(run, runtime)
+            result.update(
+                {
+                    "session_ms": session_ms,
+                    "focus_ms": focus_ms,
+                    "focus_rate": focus_rate,
+                }
+            )
+        runtime["monitor"].close()
+        ACTIVE_SESSIONS.pop(run_id, None)
+        return result
 
 
 app.add_api_route("/health", _health_response, methods=["GET"])

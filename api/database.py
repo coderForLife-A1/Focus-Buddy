@@ -88,6 +88,58 @@ class FocusSession(Base):
     created_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
+class FocusRun(Base):
+    __tablename__ = "focus_runs"
+    __table_args__ = (
+        Index("ix_focus_runs_user_started", "user_id", "started_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    started_at: Mapped[str] = mapped_column(String, nullable=False)
+    ended_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    last_heartbeat_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    focus_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    ear_average: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    distraction_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    focused_frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class FocusTelemetry(Base):
+    __tablename__ = "focus_telemetry"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_focus_telemetry_run_sequence"),
+        Index("ix_focus_telemetry_user_run", "user_id", "run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(ForeignKey("focus_runs.id", ondelete="CASCADE"), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    focus_score: Mapped[float] = mapped_column(Float, nullable=False)
+    ear_average: Mapped[float] = mapped_column(Float, nullable=False)
+    distraction_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    received_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class FocusSessionEvent(Base):
+    __tablename__ = "focus_session_events"
+    __table_args__ = (
+        Index("ix_focus_session_events_user_run", "user_id", "run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(ForeignKey("focus_runs.id", ondelete="CASCADE"), nullable=False)
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    occurred_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
 class FocusCalibration(Base):
     __tablename__ = "focus_calibrations"
 
@@ -373,6 +425,9 @@ def check_database() -> None:
             "users",
             "focus_sessions",
             "focus_calibrations",
+            "focus_runs",
+            "focus_telemetry",
+            "focus_session_events",
             "todos",
             "calendar_events",
             "summaries",
