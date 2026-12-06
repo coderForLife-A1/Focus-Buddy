@@ -27,6 +27,43 @@ CREATE TABLE IF NOT EXISTS focus_sessions (
   UNIQUE (user_id, client_session_id)
 );
 
+CREATE TABLE IF NOT EXISTS focus_runs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  state TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  last_heartbeat_at TEXT,
+  sequence INTEGER NOT NULL DEFAULT 0,
+  focus_score REAL NOT NULL DEFAULT 0,
+  ear_average REAL NOT NULL DEFAULT 0,
+  distraction_count INTEGER NOT NULL DEFAULT 0,
+  frame_count INTEGER NOT NULL DEFAULT 0,
+  focused_frame_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS focus_telemetry (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES focus_runs(id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL,
+  focus_score REAL NOT NULL,
+  ear_average REAL NOT NULL,
+  distraction_count INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  UNIQUE (run_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS focus_session_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES focus_runs(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  details TEXT,
+  occurred_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS focus_calibrations (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   neutral_ear REAL NOT NULL,
@@ -66,6 +103,12 @@ CREATE TABLE IF NOT EXISTS summaries (
 
 CREATE INDEX IF NOT EXISTS ix_focus_sessions_user_ended
   ON focus_sessions (user_id, ended_at);
+CREATE INDEX IF NOT EXISTS ix_focus_runs_user_started
+  ON focus_runs (user_id, started_at);
+CREATE INDEX IF NOT EXISTS ix_focus_telemetry_user_run
+  ON focus_telemetry (user_id, run_id);
+CREATE INDEX IF NOT EXISTS ix_focus_session_events_user_run
+  ON focus_session_events (user_id, run_id);
 CREATE INDEX IF NOT EXISTS ix_todos_user_done_id
   ON todos (user_id, is_done, id);
 CREATE INDEX IF NOT EXISTS ix_todos_user_due_date

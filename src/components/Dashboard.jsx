@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { apiFetch } from "../lib/api";
 import CommandBar from "./CommandBar";
+import FocusSessionMonitor from "./FocusSessionMonitor";
 import TextScramble from "./TextScramble";
 import useDocumentTitleScramble from "../hooks/useDocumentTitleScramble";
 
@@ -636,6 +637,8 @@ export default function Dashboard() {
           </div>
         </motion.section>
       </motion.div>
+
+      <FocusSessionMonitor />
 
       <CommandBar
         command={command}
