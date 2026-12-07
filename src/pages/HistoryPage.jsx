@@ -102,7 +102,7 @@ export default function HistoryPage() {
   }, [query]);
 
   async function clearHistory() {
-    const confirmed = window.confirm("Delete all focus session history? This cannot be undone.");
+    const confirmed = window.confirm("Are you sure to delete session history? This cannot be undone.");
     if (!confirmed) {
       return;
     }
