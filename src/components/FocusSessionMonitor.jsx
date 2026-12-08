@@ -33,16 +33,74 @@ export default function FocusSessionMonitor() {
   const runRef = useRef(null);
   const samplesRef = useRef([]);
   const sequenceRef = useRef(0);
+  const batchStartedAtRef = useRef(null);
+  const heartbeatIntervalRef = useRef(5000);
   const loopRef = useRef(false);
+  const capturePromiseRef = useRef(null);
+  const captureTimerRef = useRef(null);
   const [status, setStatus] = useState(EMPTY_STATUS);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   const stopCamera = useCallback(() => {
     loopRef.current = false;
+    window.clearTimeout(captureTimerRef.current);
+    captureTimerRef.current = null;
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
+  }, []);
+
+  const flushTelemetry = useCallback(async () => {
+    const run = runRef.current;
+    if (!run || run.state === "TAMPERED" || samplesRef.current.length === 0) return;
+
+    const batch = samplesRef.current.splice(0);
+    const focusedCount = batch.filter((item) => item.state === "FOCUSED").length;
+    const earSamples = batch.map((item) => item.ear).filter(Number.isFinite);
+    const telemetry = {
+      sequence: sequenceRef.current + 1,
+      focus_score: Number(((focusedCount / batch.length) * 100).toFixed(2)),
+      ear_average: Number(
+        (earSamples.length
+          ? earSamples.reduce((sum, value) => sum + value, 0) / earSamples.length
+          : 0
+        ).toFixed(5)
+      ),
+      distraction_count: batch.filter((item) => item.state === "DISTRACTED").length,
+      state: batch[batch.length - 1].state,
+    };
+    try {
+      telemetry.signature = await telemetrySignature(run.secret, telemetry);
+      const { response, payload } = await apiFetch(
+        `/api/sessions/${run.session_id}/telemetry`,
+        { method: "POST", body: JSON.stringify(telemetry) }
+      );
+      if (!response.ok) {
+        if (
+          response.status === 409 ||
+          (response.status === 401 && payload?.detail === "Invalid telemetry signature")
+        ) {
+          runRef.current = { ...run, state: "TAMPERED" };
+          setStatus((previous) => ({
+            ...previous,
+            state: "TAMPERED",
+            tamper_reason: payload?.detail || "telemetry_rejected",
+          }));
+        }
+        throw new Error(payload?.detail || "Telemetry was rejected.");
+      }
+      sequenceRef.current = telemetry.sequence;
+      batchStartedAtRef.current += heartbeatIntervalRef.current;
+      setStatus((previous) => ({
+        ...previous,
+        ...payload,
+        focus_state: telemetry.state,
+      }));
+    } catch (telemetryError) {
+      samplesRef.current.unshift(...batch);
+      throw telemetryError;
+    }
   }, []);
 
   const startCamera = useCallback(async () => {
@@ -80,6 +138,10 @@ export default function FocusSessionMonitor() {
           state: payload.focus_state,
           ear: payload.ear_average,
         };
+        const sampledAt = performance.now();
+        if (batchStartedAtRef.current === null) {
+          batchStartedAtRef.current = sampledAt;
+        }
         samplesRef.current.push(sample);
         setStatus((previous) => ({
           ...previous,
@@ -88,41 +150,37 @@ export default function FocusSessionMonitor() {
           distraction_count: previous.distraction_count,
         }));
 
-        if (samplesRef.current.length >= 5) {
-          const batch = samplesRef.current.splice(0, 5);
-          const focusedCount = batch.filter((item) => item.state === "FOCUSED").length;
-          const earSamples = batch.map((item) => item.ear).filter(Number.isFinite);
-          const telemetry = {
-            sequence: sequenceRef.current + 1,
-            focus_score: Number(((focusedCount / batch.length) * 100).toFixed(2)),
-            ear_average: Number(
-              (earSamples.length ? earSamples.reduce((sum, value) => sum + value, 0) / earSamples.length : 0)
-                .toFixed(5)
-            ),
-            distraction_count: batch.filter((item) => item.state === "DISTRACTED").length,
-            state: batch[batch.length - 1].state,
-          };
-          telemetry.signature = await telemetrySignature(runRef.current.secret, telemetry);
-          const { response: telemetryResponse, payload: telemetryPayload } = await apiFetch(
-            `/api/sessions/${runRef.current.session_id}/telemetry`,
-            { method: "POST", body: JSON.stringify(telemetry) }
-          );
-          if (!telemetryResponse.ok) {
-            throw new Error(telemetryPayload?.detail || "Telemetry was rejected.");
-          }
-          sequenceRef.current = telemetry.sequence;
-          setStatus((previous) => ({ ...previous, ...telemetryPayload }));
+        if (payload.state === "TAMPERED") {
+          runRef.current = { ...runRef.current, state: "TAMPERED" };
+          setError(`Monitoring integrity alert: ${payload.tamper_reason || "tampered session"}.`);
+          stopCamera();
+          return;
+        }
+        if (sampledAt - batchStartedAtRef.current >= heartbeatIntervalRef.current) {
+          await flushTelemetry();
         }
       } catch (captureError) {
         setError(captureError.message || "Focus monitoring stopped unexpectedly.");
         stopCamera();
         return;
       }
-      if (loopRef.current) window.setTimeout(captureNextFrame, 1000);
+      if (loopRef.current) {
+        captureTimerRef.current = window.setTimeout(() => {
+          const pending = captureNextFrame();
+          capturePromiseRef.current = pending;
+          pending.finally(() => {
+            if (capturePromiseRef.current === pending) capturePromiseRef.current = null;
+          });
+        }, 1000);
+      }
     };
 
-    captureNextFrame();
-  }, [stopCamera]);
+    const firstCapture = captureNextFrame();
+    capturePromiseRef.current = firstCapture;
+    firstCapture.finally(() => {
+      if (capturePromiseRef.current === firstCapture) capturePromiseRef.current = null;
+    });
+  }, [flushTelemetry, stopCamera]);
 
   const startSession = async () => {
     setBusy(true);
@@ -140,6 +198,8 @@ export default function FocusSessionMonitor() {
       runRef.current = payload;
       samplesRef.current = [];
       sequenceRef.current = 0;
+      batchStartedAtRef.current = null;
+      heartbeatIntervalRef.current = payload.heartbeat_interval_seconds * 1000;
       setStatus(payload);
       await startCamera();
     } catch (startError) {
@@ -158,13 +218,16 @@ export default function FocusSessionMonitor() {
     if (!runRef.current) return;
     setBusy(true);
     try {
+      stopCamera();
+      await capturePromiseRef.current;
+      await flushTelemetry();
       const { response, payload } = await apiFetch(
         `/api/sessions/${runRef.current.session_id}/pause`,
         { method: "POST" }
       );
       if (!response.ok) throw new Error(payload?.detail || "Unable to pause focus monitoring.");
-      stopCamera();
       runRef.current = { ...runRef.current, ...payload };
+      batchStartedAtRef.current = null;
       setStatus(payload);
     } catch (pauseError) {
       setError(pauseError.message);
@@ -184,6 +247,7 @@ export default function FocusSessionMonitor() {
       );
       if (!response.ok) throw new Error(payload?.detail || "Unable to resume focus monitoring.");
       runRef.current = { ...runRef.current, ...payload };
+      batchStartedAtRef.current = null;
       setStatus(payload);
       await startCamera();
     } catch (resumeError) {
@@ -198,6 +262,8 @@ export default function FocusSessionMonitor() {
     setBusy(true);
     stopCamera();
     try {
+      await capturePromiseRef.current;
+      await flushTelemetry();
       const { response, payload } = await apiFetch(
         `/api/sessions/${runRef.current.session_id}/complete`,
         { method: "POST" }
@@ -275,7 +341,12 @@ export default function FocusSessionMonitor() {
             Resume session
           </button>
         ) : (
-          <button type="button" disabled={busy} onClick={pauseSession} className={buttonClass}>
+          <button
+            type="button"
+            disabled={busy || status.state !== "ACTIVE"}
+            onClick={pauseSession}
+            className={buttonClass}
+          >
             Pause
           </button>
         )}

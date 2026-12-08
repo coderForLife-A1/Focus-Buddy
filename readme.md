@@ -17,6 +17,7 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 - **Backend:** FastAPI application with the Flask API mounted for shared route handling
 - **Persistence:** SQLite managed with SQLAlchemy; database tables are initialized and migrated automatically
 - **Local focus monitoring:** OpenCV and MediaPipe Face Mesh with EAR, head-pose/gaze classification, fixed-size NumPy buffers, and per-user calibration stored in SQLite
+- **Session integrity:** authenticated camera sessions with signed five-second telemetry batches, monotonic sequences, and frame/heartbeat tamper detection
 - **AI:** OpenRouter for Cipher and generated summaries, with an extractive local fallback for summaries
 - **Deployment:** Vercel routing is configured in `vercel.json`
 
@@ -95,12 +96,14 @@ The local FastAPI server and Vercel Flask entry point expose the following route
 | Health | `GET /api/health` |
 | Authentication | `GET /api/auth/config`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
 | Microsoft sign-in | `GET /api/auth/msal/login`, `GET /api/auth/msal/callback`, `POST /api/auth/msal/exchange` |
+| Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/pause`, `POST /api/sessions/{id}/resume`, `POST /api/sessions/{id}/complete` |
 | Cipher and AI | `GET /api/ai-config`, `POST /api/ai-summarize`, `POST /api/cipher`, `POST /api/cipher/intent` |
 | Focus and insights | `GET`, `POST`, and `DELETE /api/focus-sessions`; `GET /api/velocity` |
 | Tasks | `GET` and `POST /api/todos`; `PATCH` and `DELETE /api/todos/{id}` |
 | Task aliases | `GET` and `POST /api/tasks`; `PATCH` and `DELETE /api/tasks/{id}` |
 
 Authenticated API requests use bearer tokens. Task and focus-session data is scoped to the signed-in account.
+The focus monitor starts a per-user calibration when no saved baseline exists, then accepts signed HMAC-SHA256 metric batches with strictly increasing sequence numbers. Frame gaps, repeated/frozen frames, invalid signatures, and replayed batches are persisted as tampering events with the session's user ID.
 
 ## Tests and Build
 

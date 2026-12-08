@@ -1,9 +1,13 @@
+import base64
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import cv2
+import numpy as np
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -16,11 +20,38 @@ from api.main import app, telemetry_signing_bytes
 
 
 class FakeFocusMonitor:
+    def load_calibration(self, _user_id):
+        return object()
+
+    def start_calibration(self, _user_id, *, timestamp=None):
+        pass
+
     def process_frame(self, _frame, *, timestamp=None):
         return FrameResult(FocusState.FOCUSED, ear_left=0.31, ear_right=0.33)
 
     def close(self):
         pass
+
+
+class UncalibratedFakeFocusMonitor(FakeFocusMonitor):
+    def load_calibration(self, _user_id):
+        return None
+
+    def start_calibration(self, _user_id, *, timestamp=None):
+        self.calibration_started_at = timestamp
+
+    def process_frame(self, _frame, *, timestamp=None):
+        calibration = (
+            object()
+            if timestamp - self.calibration_started_at >= main_module.CALIBRATION_SECONDS
+            else None
+        )
+        return FrameResult(
+            FocusState.FOCUSED,
+            ear_left=0.31,
+            ear_right=0.33,
+            calibration=calibration,
+        )
 
 
 class FocusSessionApiTests(unittest.TestCase):
@@ -65,7 +96,7 @@ class FocusSessionApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
-    def signed_telemetry(self, run, sequence=1):
+    def signed_telemetry(self, run, sequence=1, **metrics):
         payload = {
             "sequence": sequence,
             "focus_score": 80.25,
@@ -73,6 +104,7 @@ class FocusSessionApiTests(unittest.TestCase):
             "distraction_count": 2,
             "state": "FOCUSED",
         }
+        payload.update(metrics)
         import hashlib
         import hmac
 
@@ -157,6 +189,167 @@ class FocusSessionApiTests(unittest.TestCase):
                 {event.details for event in events},
                 {"invalid_telemetry_signature", "invalid_telemetry_sequence"},
             )
+
+    def test_fifteen_second_session_persists_exact_signed_metrics_and_tampering(self):
+        run = self.start_run()
+        runtime = main_module.ACTIVE_SESSIONS[run["session_id"]]
+        runtime["started_monotonic"] -= 15
+        with self.session_factory() as db:
+            saved_run = db.get(FocusRun, run["session_id"])
+            saved_run.started_at = (
+                datetime.fromisoformat(saved_run.started_at) - timedelta(seconds=15)
+            ).isoformat()
+
+        measured_batches = [
+            (60.5, 0.25, 1, "DISTRACTED"),
+            (80.25, 0.31234, 2, "FOCUSED"),
+            (99.5, 0.34, 0, "FOCUSED"),
+        ]
+        for sequence, (score, ear, distractions, state) in enumerate(measured_batches, start=1):
+            payload = self.signed_telemetry(
+                run,
+                sequence,
+                focus_score=score,
+                ear_average=ear,
+                distraction_count=distractions,
+                state=state,
+            )
+            response = self.client.post(
+                f"/api/sessions/{run['session_id']}/telemetry",
+                headers=self.headers,
+                json=payload,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        replay = self.client.post(
+            f"/api/sessions/{run['session_id']}/telemetry",
+            headers=self.headers,
+            json=self.signed_telemetry(
+                run,
+                3,
+                focus_score=99.5,
+                ear_average=0.34,
+                distraction_count=0,
+                state="FOCUSED",
+            ),
+        )
+        self.assertEqual(replay.status_code, 409)
+
+        completed = self.client.post(
+            f"/api/sessions/{run['session_id']}/complete",
+            headers=self.headers,
+        )
+        self.assertEqual(completed.status_code, 200, completed.text)
+
+        with self.session_factory() as db:
+            saved_session = db.scalar(
+                select(FocusSession).where(FocusSession.client_session_id == run["session_id"])
+            )
+            saved_run = db.get(FocusRun, run["session_id"])
+            rows = db.scalars(
+                select(FocusTelemetry)
+                .where(FocusTelemetry.run_id == run["session_id"])
+                .order_by(FocusTelemetry.sequence)
+            ).all()
+            tampering = db.scalars(
+                select(FocusSessionEvent).where(
+                    FocusSessionEvent.user_id == self.user_id,
+                    FocusSessionEvent.run_id == run["session_id"],
+                    FocusSessionEvent.event_type == "TAMPERED",
+                )
+            ).all()
+
+        self.assertEqual(saved_session.user_id, self.user_id)
+        self.assertAlmostEqual(saved_session.focus_rate, sum(row[0] for row in measured_batches) / 3)
+        self.assertEqual(saved_session.distraction_count, 3)
+        self.assertAlmostEqual(saved_run.focus_score, saved_session.focus_rate)
+        self.assertAlmostEqual(saved_run.ear_average, sum(row[1] for row in measured_batches) / 3)
+        self.assertEqual(
+            [
+                (row.sequence, row.focus_score, row.ear_average, row.distraction_count, row.state, row.user_id)
+                for row in rows
+            ],
+            [
+                (sequence, *metrics, self.user_id)
+                for sequence, metrics in enumerate(measured_batches, start=1)
+            ],
+        )
+        self.assertEqual([event.details for event in tampering], ["invalid_telemetry_sequence"])
+
+    def test_repeated_camera_frames_and_missing_heartbeat_mark_session_tampered(self):
+        frozen_run = self.start_run()
+        frozen_runtime = main_module.ACTIVE_SESSIONS[frozen_run["session_id"]]
+        frozen_runtime["started_monotonic"] -= 6
+        frame = np.arange(120 * 160 * 3, dtype=np.uint8).reshape((120, 160, 3))
+        success, encoded = cv2.imencode(".jpg", frame)
+        self.assertTrue(success)
+        image_payload = {"image": base64.b64encode(encoded).decode("ascii")}
+        for _ in range(main_module.FROZEN_FRAME_LIMIT + 1):
+            response = self.client.post(
+                f"/api/sessions/{frozen_run['session_id']}/frame",
+                headers=self.headers,
+                json=image_payload,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        heartbeat_run = self.start_run()
+        main_module.ACTIVE_SESSIONS[heartbeat_run["session_id"]]["started_monotonic"] -= 6
+        accepted = self.client.post(
+            f"/api/sessions/{heartbeat_run['session_id']}/telemetry",
+            headers=self.headers,
+            json=self.signed_telemetry(heartbeat_run),
+        )
+        self.assertEqual(accepted.status_code, 200)
+        main_module.ACTIVE_SESSIONS[heartbeat_run["session_id"]]["last_frame_monotonic"] -= (
+            main_module.HEARTBEAT_TIMEOUT_SECONDS + 1
+        )
+        status = self.client.get(
+            f"/api/sessions/{heartbeat_run['session_id']}",
+            headers=self.headers,
+        )
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["state"], "TAMPERED")
+        self.assertEqual(status.json()["tamper_reason"], "heartbeat_timeout")
+
+        with self.session_factory() as db:
+            events = db.scalars(
+                select(FocusSessionEvent).where(
+                    FocusSessionEvent.user_id == self.user_id,
+                    FocusSessionEvent.event_type == "TAMPERED",
+                )
+            ).all()
+        details = {event.details for event in events}
+        self.assertIn("frozen_or_covered_camera", details)
+        self.assertIn("heartbeat_timeout", details)
+
+    def test_new_user_calibrates_from_first_camera_frame_before_activation(self):
+        with patch.object(main_module, "FocusMonitor", UncalibratedFakeFocusMonitor):
+            run = self.start_run()
+            runtime = main_module.ACTIVE_SESSIONS[run["session_id"]]
+            frame = np.arange(120 * 160 * 3, dtype=np.uint8).reshape((120, 160, 3))
+            success, encoded = cv2.imencode(".jpg", frame)
+            self.assertTrue(success)
+            image_payload = {"image": base64.b64encode(encoded).decode("ascii")}
+
+            first_frame = self.client.post(
+                f"/api/sessions/{run['session_id']}/frame",
+                headers=self.headers,
+                json=image_payload,
+            )
+            self.assertEqual(first_frame.status_code, 200, first_frame.text)
+            self.assertEqual(first_frame.json()["state"], "CALIBRATING")
+            self.assertTrue(runtime["calibration_started"])
+
+            runtime["monitor"].calibration_started_at -= main_module.CALIBRATION_SECONDS
+            runtime["started_monotonic"] -= main_module.CALIBRATION_SECONDS
+            second_frame = self.client.post(
+                f"/api/sessions/{run['session_id']}/frame",
+                headers=self.headers,
+                json=image_payload,
+            )
+
+        self.assertEqual(second_frame.status_code, 200, second_frame.text)
+        self.assertEqual(second_frame.json()["state"], "ACTIVE")
 
     def test_session_routes_require_authentication(self):
         self.assertEqual(self.client.post("/api/sessions/start", json={}).status_code, 401)

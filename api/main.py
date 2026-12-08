@@ -18,6 +18,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from starlette.middleware.wsgi import WSGIMiddleware
 
 from api.auth import (
@@ -50,8 +51,17 @@ CALIBRATION_SECONDS = 5.0
 HEARTBEAT_TIMEOUT_SECONDS = 12.0
 FROZEN_FRAME_VARIANCE = 0.1
 FROZEN_FRAME_LIMIT = 8
+FROZEN_FRAME_DELTA = 0.1
 SESSION_LOCK = threading.RLock()
 ACTIVE_SESSIONS: Dict[str, dict] = {}
+ALLOWED_SESSION_TRANSITIONS = {
+    "IDLE": {"CALIBRATING"},
+    "CALIBRATING": {"ACTIVE", "TAMPERED", "PAUSED", "COMPLETED"},
+    "ACTIVE": {"TAMPERED", "PAUSED", "COMPLETED"},
+    "TAMPERED": {"COMPLETED"},
+    "PAUSED": {"ACTIVE", "TAMPERED", "COMPLETED"},
+    "COMPLETED": set(),
+}
 
 
 class RegisterPayload(BaseModel):
@@ -112,6 +122,8 @@ def _transition(db, run: FocusRun, next_state: str, details: Optional[str] = Non
     if run.state == next_state:
         return
     previous_state = run.state
+    if next_state not in ALLOWED_SESSION_TRANSITIONS.get(previous_state, set()):
+        raise RuntimeError(f"Invalid focus session transition: {previous_state}->{next_state}")
     run.state = next_state
     _record_event(db, run.id, run.user_id, "STATE_CHANGE", f"{previous_state}->{next_state}" + (
         f": {details}" if details else ""
@@ -135,7 +147,8 @@ def _owned_run(db, run_id: str, user_id: str) -> FocusRun:
 
 
 def _check_heartbeat(db, run: FocusRun, runtime: dict, now: float) -> bool:
-    if run.state == "ACTIVE" and now - runtime["last_activity_monotonic"] > HEARTBEAT_TIMEOUT_SECONDS:
+    last_frame = runtime.get("last_frame_monotonic", runtime["started_monotonic"])
+    if run.state == "ACTIVE" and now - last_frame > HEARTBEAT_TIMEOUT_SECONDS:
         _mark_tampered(db, run, runtime, "heartbeat_timeout")
         return False
     return run.state not in {"TAMPERED", "COMPLETED"}
@@ -310,12 +323,18 @@ def start_focus_run(current_user: AuthenticatedUser = Depends(get_current_user))
     run_id = str(uuid.uuid4())
     secret = secrets.token_urlsafe(32)
     started_at = _utc_now_iso()
+    monitor = None
     try:
         monitor = FocusMonitor()
+        calibration = monitor.load_calibration(current_user.user_id)
     except Exception as exc:
+        if monitor is not None:
+            monitor.close()
         logger.exception("Could not initialize focus monitor")
         raise HTTPException(status_code=503, detail="Focus monitor is unavailable") from exc
 
+    now = time.monotonic()
+    calibration_required = calibration is None
     run = FocusRun(
         id=run_id,
         user_id=current_user.user_id,
@@ -331,14 +350,16 @@ def start_focus_run(current_user: AuthenticatedUser = Depends(get_current_user))
         logger.exception("Could not create focus session")
         raise HTTPException(status_code=500, detail="Could not create focus session")
 
-    now = time.monotonic()
     with SESSION_LOCK:
         ACTIVE_SESSIONS[run_id] = {
             "user_id": current_user.user_id,
             "secret": secret,
             "monitor": monitor,
             "started_monotonic": now,
-            "last_activity_monotonic": now,
+            "last_frame_monotonic": now,
+            "calibration_complete": not calibration_required,
+            "calibration_started": not calibration_required,
+            "last_frame_gray": None,
             "low_variance_frames": 0,
             "tamper_reason": None,
         }
@@ -375,28 +396,46 @@ def process_focus_frame(
                 return {**_session_response(run, runtime), "focus_state": "ABSENT"}
             if run.state == "PAUSED":
                 raise HTTPException(status_code=409, detail="Focus session is paused")
-            if now - runtime["started_monotonic"] >= CALIBRATION_SECONDS and run.state == "CALIBRATING":
-                _transition(db, run, "ACTIVE")
-
             try:
+                if not runtime["calibration_started"]:
+                    runtime["monitor"].start_calibration(current_user.user_id, timestamp=now)
+                    runtime["calibration_started"] = True
                 result = runtime["monitor"].process_frame(frame, timestamp=now)
             except Exception:
                 logger.exception("Focus monitor failed while processing a frame")
                 raise HTTPException(status_code=500, detail="Focus monitor failed to process frame")
 
-            variance = float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).var())
+            if result.calibration is not None:
+                runtime["calibration_complete"] = True
+            if (
+                run.state == "CALIBRATING"
+                and now - runtime["started_monotonic"] >= CALIBRATION_SECONDS
+                and runtime["calibration_complete"]
+            ):
+                _transition(db, run, "ACTIVE")
+
+            gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            variance = float(gray_frame.var())
             if run.state == "ACTIVE":
+                previous_gray = runtime.get("last_frame_gray")
+                repeated_frame = (
+                    previous_gray is not None
+                    and float(cv2.absdiff(gray_frame, previous_gray).mean()) <= FROZEN_FRAME_DELTA
+                )
                 runtime["low_variance_frames"] = (
-                    runtime["low_variance_frames"] + 1 if variance <= FROZEN_FRAME_VARIANCE else 0
+                    runtime["low_variance_frames"] + 1
+                    if variance <= FROZEN_FRAME_VARIANCE or repeated_frame
+                    else 0
                 )
                 if runtime["low_variance_frames"] >= FROZEN_FRAME_LIMIT:
                     _mark_tampered(db, run, runtime, "frozen_or_covered_camera")
 
+            runtime["last_frame_gray"] = gray_frame
             run.frame_count += 1
             if result.state is FocusState.FOCUSED:
                 run.focused_frame_count += 1
             run.last_heartbeat_at = _utc_now_iso()
-            runtime["last_activity_monotonic"] = now
+            runtime["last_frame_monotonic"] = now
 
             ear_values = [value for value in (result.ear_left, result.ear_right) if value is not None]
             ear_average = sum(ear_values) / len(ear_values) if ear_values else None
@@ -449,7 +488,11 @@ def accept_focus_telemetry(
             elif run.state == "PAUSED":
                 rejection = (409, "Focus session is paused")
             else:
-                if now - runtime["started_monotonic"] >= CALIBRATION_SECONDS and run.state == "CALIBRATING":
+                if (
+                    now - runtime["started_monotonic"] >= CALIBRATION_SECONDS
+                    and runtime["calibration_complete"]
+                    and run.state == "CALIBRATING"
+                ):
                     _transition(db, run, "ACTIVE")
 
                 run.sequence = payload.sequence
@@ -457,7 +500,6 @@ def accept_focus_telemetry(
                 run.ear_average = payload.ear_average
                 run.distraction_count += payload.distraction_count
                 run.last_heartbeat_at = _utc_now_iso()
-                runtime["last_activity_monotonic"] = now
                 db.add(
                     FocusTelemetry(
                         user_id=current_user.user_id,
@@ -512,14 +554,20 @@ def pause_focus_run(
     runtime = ACTIVE_SESSIONS.get(run_id)
     if runtime is None or runtime["user_id"] != current_user.user_id:
         raise HTTPException(status_code=404, detail="Focus session not found")
+    heartbeat_expired = False
     with SESSION_LOCK:
         with database_session() as db:
             run = _owned_run(db, run_id, current_user.user_id)
-            if run.state not in {"ACTIVE", "CALIBRATING"}:
+            heartbeat_expired = not _check_heartbeat(db, run, runtime, time.monotonic())
+            if not heartbeat_expired and run.state != "ACTIVE":
                 raise HTTPException(status_code=409, detail="Focus session cannot be paused")
-            _transition(db, run, "PAUSED")
-            runtime["last_activity_monotonic"] = time.monotonic()
-            return _session_response(run, runtime)
+            if not heartbeat_expired:
+                _transition(db, run, "PAUSED")
+                runtime["last_frame_monotonic"] = time.monotonic()
+                response = _session_response(run, runtime)
+    if heartbeat_expired:
+        raise HTTPException(status_code=409, detail="Focus session heartbeat timed out")
+    return response
 
 
 @app.post("/api/sessions/{run_id}/resume")
@@ -536,7 +584,7 @@ def resume_focus_run(
             if run.state != "PAUSED":
                 raise HTTPException(status_code=409, detail="Focus session is not paused")
             _transition(db, run, "ACTIVE")
-            runtime["last_activity_monotonic"] = time.monotonic()
+            runtime["last_frame_monotonic"] = time.monotonic()
             return _session_response(run, runtime)
 
 
@@ -561,7 +609,16 @@ def complete_focus_run(
             )
             telemetry_count = db.query(FocusTelemetry).filter_by(run_id=run_id).count()
             if telemetry_count:
-                focus_rate = min(100.0, max(0.0, run.focus_score))
+                mean_focus_score, mean_ear_average = db.query(
+                    func.avg(FocusTelemetry.focus_score),
+                    func.avg(FocusTelemetry.ear_average),
+                ).filter_by(
+                    run_id=run_id,
+                    user_id=current_user.user_id,
+                ).one()
+                focus_rate = min(100.0, max(0.0, float(mean_focus_score or 0.0)))
+                run.focus_score = focus_rate
+                run.ear_average = float(mean_ear_average or 0.0)
             else:
                 focus_rate = (
                     100.0 * run.focused_frame_count / run.frame_count if run.frame_count else 0.0
