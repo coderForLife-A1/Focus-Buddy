@@ -4,12 +4,12 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 
 ## What You Can Do
 
-- **Focus with Cipher:** use a built-in focus timer, enter commands, or enable supported browser speech recognition and say “Hey Cipher.”
-- **Plan your work:** create, edit, complete, and schedule tasks with optional due dates.
-- **Review your progress:** browse focus-session history and view task and focus-time trends in the Velocity dashboard.
-- **Keep a calendar:** see task activity alongside Indian public holidays.
-- **Summarize documents:** paste text or upload a PDF or text file, adjust summary length, then copy or download the result as a PDF.
-- **Manage your account:** register and sign in with local credentials; Microsoft sign-in can be enabled by configuring MSAL.
+- **Focus with Cipher:** Use a built-in focus timer, enter commands, or enable supported browser speech recognition and say “Hey Cipher.”
+- **Plan your work:** Create, edit, complete, and schedule tasks with optional due dates.
+- **Review your progress:** Browse focus-session history and view task and focus-time trends in the Velocity dashboard.
+- **Keep a calendar:** See task activity alongside Indian public holidays.
+- **Summarize documents:** Paste text or upload a PDF or text file, adjust summary length, then copy or download the result as a PDF.
+- **Manage your account:** Register and sign in with local credentials; Microsoft sign-in can be enabled by configuring MSAL.
 
 ## Technology
 
