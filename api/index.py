@@ -25,7 +25,9 @@ from api.auth import (
     verify_access_token,
 )
 from api.database import (
+    CalendarEvent,
     FocusSession,
+    Summary,
     Todo,
     check_database,
     database_session,
@@ -132,7 +134,7 @@ def _infer_ai_provider(api_key: str) -> str:
 
 def _get_ai_api_key() -> str:
     openrouter_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
-    if openrouter_key:
+    if openrouter_key and openrouter_key != "your-openrouter-api-key":
         return openrouter_key
 
     return ""
@@ -884,7 +886,7 @@ def ai_config():
 
 @app.route("/api/ai-summarize", methods=["POST"])
 def ai_summarize():
-    _user_id, user_error = _get_request_user_id()
+    user_id, user_error = _get_request_user_id()
     if user_error:
         return _unauthorized_response(user_error)
 
@@ -906,6 +908,7 @@ def ai_summarize():
     api_key = _get_ai_api_key()
 
     if not api_key:
+        _save_summary_record(user_id, source_text, local_summary["summary"], "local")
         return jsonify(
             _build_local_summary_response(
                 local_summary,
@@ -917,6 +920,7 @@ def ai_summarize():
     try:
         provider = _infer_ai_provider(api_key)
         ai_summary, model_used = _ai_summarize_with_openrouter(api_key, source_text, ratio_percent)
+        _save_summary_record(user_id, source_text, ai_summary, provider)
 
         return jsonify(
             {
@@ -930,6 +934,7 @@ def ai_summarize():
             }
         )
     except OpenRouterFallbackError as exc:
+        _save_summary_record(user_id, source_text, local_summary["summary"], "local")
         return jsonify(
             _build_local_summary_response(
                 local_summary,
@@ -943,6 +948,7 @@ def ai_summarize():
             )
         )
     except urlerror.HTTPError as exc:
+        _save_summary_record(user_id, source_text, local_summary["summary"], "local")
         return jsonify(
             _build_local_summary_response(
                 local_summary,
@@ -956,6 +962,7 @@ def ai_summarize():
             )
         )
     except urlerror.URLError as exc:
+        _save_summary_record(user_id, source_text, local_summary["summary"], "local")
         return jsonify(
             _build_local_summary_response(
                 local_summary,
@@ -968,6 +975,7 @@ def ai_summarize():
             )
         )
     except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        _save_summary_record(user_id, source_text, local_summary["summary"], "local")
         return jsonify(
             _build_local_summary_response(
                 local_summary,
@@ -1239,6 +1247,8 @@ def cipher_intent():
 
 
 @app.route("/api/focus-sessions", methods=["POST"])
+@app.route("/api/sessions", methods=["POST"])
+@app.route("/sessions", methods=["POST"])
 def create_focus_session():
     user_id, user_error = _get_request_user_id()
     if user_error:
@@ -1307,6 +1317,8 @@ def create_focus_session():
 
 
 @app.route("/api/focus-sessions", methods=["GET"])
+@app.route("/api/sessions", methods=["GET"])
+@app.route("/sessions", methods=["GET"])
 def list_focus_sessions():
     user_id, user_error = _get_request_user_id()
     if user_error:
@@ -1354,6 +1366,8 @@ def list_focus_sessions():
 
 
 @app.route("/api/focus-sessions", methods=["DELETE"])
+@app.route("/api/sessions", methods=["DELETE"])
+@app.route("/sessions", methods=["DELETE"])
 def delete_focus_sessions():
     user_id, user_error = _get_request_user_id()
     if user_error:
@@ -1565,6 +1579,176 @@ def tasks_alias_item(todo_id: int):
     if request.method == "PATCH":
         return update_todo(todo_id)
     return delete_todo(todo_id)
+
+
+def _save_summary_record(user_id: str, source_text: str, summary_text: str, provider: str) -> None:
+    if not summary_text:
+        return
+    try:
+        with database_session() as db:
+            db.add(
+                Summary(
+                    user_id=user_id,
+                    source_text=source_text,
+                    summary_text=summary_text,
+                    provider=provider,
+                    created_at=_utc_now_iso(),
+                )
+            )
+    except Exception:
+        pass
+
+
+def _serialize_calendar_event(row: CalendarEvent) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "userId": row.user_id,
+        "title": row.title,
+        "startAt": row.start_at,
+        "endAt": row.end_at,
+        "createdAt": row.created_at,
+    }
+
+
+def _serialize_summary(row: Summary) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "userId": row.user_id,
+        "sourceText": row.source_text,
+        "summaryText": row.summary_text,
+        "provider": row.provider,
+        "createdAt": row.created_at,
+    }
+
+
+@app.route("/api/calendar-events", methods=["GET"])
+@app.route("/api/calendar", methods=["GET"])
+@app.route("/calendar-events", methods=["GET"])
+def list_calendar_events():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    try:
+        with database_session() as db:
+            rows = db.scalars(
+                select(CalendarEvent)
+                .where(CalendarEvent.user_id == user_id)
+                .order_by(CalendarEvent.start_at.asc(), CalendarEvent.id.desc())
+            ).all()
+        return jsonify({"events": [_serialize_calendar_event(row) for row in rows]})
+    except Exception as exc:
+        return _json_error("Failed to fetch calendar events", 500, {"reason": str(exc)})
+
+
+@app.route("/api/calendar-events", methods=["POST"])
+@app.route("/api/calendar", methods=["POST"])
+@app.route("/calendar-events", methods=["POST"])
+def create_calendar_event():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    payload = _read_json()
+    title = str(payload.get("title") or "").strip()
+    start_at = str(payload.get("startAt") or payload.get("start_at") or "").strip()
+    raw_end = payload.get("endAt", payload.get("end_at"))
+    end_at = str(raw_end).strip() if raw_end is not None else None
+
+    if not title or not start_at:
+        return _json_error("title and startAt are required", 400)
+
+    try:
+        with database_session() as db:
+            event_row = CalendarEvent(
+                user_id=user_id,
+                title=title,
+                start_at=start_at,
+                end_at=end_at or None,
+                created_at=_utc_now_iso(),
+            )
+            db.add(event_row)
+            db.flush()
+            serialized = _serialize_calendar_event(event_row)
+        return jsonify({"event": serialized}), 201
+    except Exception as exc:
+        return _json_error("Failed to create calendar event", 500, {"reason": str(exc)})
+
+
+@app.route("/api/calendar-events/<int:event_id>", methods=["DELETE"])
+@app.route("/api/calendar/<int:event_id>", methods=["DELETE"])
+@app.route("/calendar-events/<int:event_id>", methods=["DELETE"])
+def delete_calendar_event(event_id: int):
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    try:
+        with database_session() as db:
+            existing = db.scalar(
+                select(CalendarEvent.id)
+                .where(CalendarEvent.id == event_id, CalendarEvent.user_id == user_id)
+                .limit(1)
+            )
+            if existing is None:
+                return _json_error("Calendar event not found", 404)
+            db.query(CalendarEvent).filter(
+                CalendarEvent.id == event_id, CalendarEvent.user_id == user_id
+            ).delete()
+        return jsonify({"ok": True})
+    except Exception as exc:
+        return _json_error("Failed to delete calendar event", 500, {"reason": str(exc)})
+
+
+@app.route("/api/summaries", methods=["GET"])
+@app.route("/summaries", methods=["GET"])
+def list_summaries():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    try:
+        with database_session() as db:
+            rows = db.scalars(
+                select(Summary)
+                .where(Summary.user_id == user_id)
+                .order_by(Summary.id.desc())
+                .limit(100)
+            ).all()
+        return jsonify({"summaries": [_serialize_summary(row) for row in rows]})
+    except Exception as exc:
+        return _json_error("Failed to fetch summaries", 500, {"reason": str(exc)})
+
+
+@app.route("/api/summaries", methods=["POST"])
+@app.route("/summaries", methods=["POST"])
+def create_summary():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    payload = _read_json()
+    source_text = str(payload.get("sourceText") or payload.get("source_text") or "").strip()
+    summary_text = str(payload.get("summaryText") or payload.get("summary_text") or "").strip()
+    provider = str(payload.get("provider") or "local").strip() or "local"
+    if not source_text or not summary_text:
+        return _json_error("sourceText and summaryText are required", 400)
+
+    try:
+        with database_session() as db:
+            row = Summary(
+                user_id=user_id,
+                source_text=source_text,
+                summary_text=summary_text,
+                provider=provider,
+                created_at=_utc_now_iso(),
+            )
+            db.add(row)
+            db.flush()
+            serialized = _serialize_summary(row)
+        return jsonify({"summary": serialized}), 201
+    except Exception as exc:
+        return _json_error("Failed to store summary", 500, {"reason": str(exc)})
 
 
 @app.route("/api/health", methods=["GET"])

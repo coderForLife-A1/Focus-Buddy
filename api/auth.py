@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 import re
 import secrets
@@ -12,10 +14,12 @@ import jwt
 from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from passlib.context import CryptContext
 from sqlalchemy import select
-from werkzeug.security import check_password_hash, generate_password_hash
 
 from api.database import User, database_session, ensure_user
+
+_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 load_dotenv()
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -169,6 +173,22 @@ def _get_jwks_client(jwks_uri: str) -> jwt.PyJWKClient:
     return client
 
 
+def _read_jwt_claims_unverified(token: str) -> Dict[str, Any]:
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise AuthError("Malformed authorization token")
+    payload_segment = parts[1]
+    padding = "=" * (-len(payload_segment) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode((payload_segment + padding).encode("ascii"))
+        parsed = json.loads(decoded.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AuthError("Malformed authorization token") from exc
+    if not isinstance(parsed, dict):
+        raise AuthError("Malformed authorization token")
+    return parsed
+
+
 def _verify_microsoft_jwt(token: str) -> AuthenticatedUser:
     settings = get_msal_settings()
     client_id = settings["client_id"]
@@ -176,14 +196,7 @@ def _verify_microsoft_jwt(token: str) -> AuthenticatedUser:
     if not client_id:
         raise AuthError("Microsoft OAuth2 is not configured", 401)
 
-    try:
-        unverified_claims = jwt.decode(
-            token,
-            options={"verify_signature": False, "verify_exp": False},
-            algorithms=["RS256"],
-        )
-    except jwt.PyJWTError as exc:
-        raise AuthError("Malformed authorization token") from exc
+    unverified_claims = _read_jwt_claims_unverified(token)
 
     issuer = str(unverified_claims.get("iss") or "")
     if not (
@@ -345,7 +358,7 @@ def register_local_user(email: Any, password: Any, name: Any = None) -> Dict[str
             id=str(uuid.uuid4()),
             email=normalized_email,
             name=display_name or normalized_email.split("@")[0],
-            password_hash=generate_password_hash(raw_password),
+            password_hash=_pwd_context.hash(raw_password),
             auth_provider="local",
             created_at=now_iso,
             updated_at=now_iso,
@@ -376,7 +389,13 @@ def authenticate_local_user(email: Any, password: Any) -> Dict[str, Any]:
 
     with database_session() as db:
         user = db.scalar(select(User).where(User.email == normalized_email).limit(1))
-        if user is None or not user.password_hash or not check_password_hash(user.password_hash, raw_password):
+        if user is None or not user.password_hash:
+            raise AuthError("Invalid email or password", status_code=401)
+        try:
+            password_valid = _pwd_context.verify(raw_password, user.password_hash)
+        except ValueError:
+            password_valid = False
+        if not password_valid:
             raise AuthError("Invalid email or password", status_code=401)
 
         auth_user = AuthenticatedUser(
