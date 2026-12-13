@@ -1,6 +1,7 @@
 import os
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -85,6 +86,71 @@ class FocusSession(Base):
     focus_rate: Mapped[float] = mapped_column(Float, nullable=False)
     distraction_count: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class FocusRun(Base):
+    __tablename__ = "focus_runs"
+    __table_args__ = (
+        Index("ix_focus_runs_user_started", "user_id", "started_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    started_at: Mapped[str] = mapped_column(String, nullable=False)
+    ended_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    last_heartbeat_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    focus_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    ear_average: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    distraction_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    focused_frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class FocusTelemetry(Base):
+    __tablename__ = "focus_telemetry"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_focus_telemetry_run_sequence"),
+        Index("ix_focus_telemetry_user_run", "user_id", "run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(ForeignKey("focus_runs.id", ondelete="CASCADE"), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    focus_score: Mapped[float] = mapped_column(Float, nullable=False)
+    ear_average: Mapped[float] = mapped_column(Float, nullable=False)
+    distraction_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    received_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class FocusSessionEvent(Base):
+    __tablename__ = "focus_session_events"
+    __table_args__ = (
+        Index("ix_focus_session_events_user_run", "user_id", "run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(ForeignKey("focus_runs.id", ondelete="CASCADE"), nullable=False)
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    occurred_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class FocusCalibration(Base):
+    __tablename__ = "focus_calibrations"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    neutral_ear: Mapped[float] = mapped_column(Float, nullable=False)
+    neutral_pitch: Mapped[float] = mapped_column(Float, nullable=False)
+    neutral_yaw: Mapped[float] = mapped_column(Float, nullable=False)
+    neutral_roll: Mapped[float] = mapped_column(Float, nullable=False)
+    calibrated_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
 class Todo(Base):
@@ -304,6 +370,53 @@ def ensure_user(
         return user
 
 
+def save_focus_calibration(
+    user_id: str,
+    *,
+    neutral_ear: float,
+    neutral_pitch: float,
+    neutral_yaw: float,
+    neutral_roll: float,
+) -> dict[str, float | str]:
+    with database_session() as db:
+        if db.get(User, user_id) is None:
+            raise ValueError(f"Cannot save focus calibration for unknown user: {user_id}")
+
+        calibration = db.get(FocusCalibration, user_id)
+        if calibration is None:
+            calibration = FocusCalibration(user_id=user_id)
+            db.add(calibration)
+        calibration.neutral_ear = neutral_ear
+        calibration.neutral_pitch = neutral_pitch
+        calibration.neutral_yaw = neutral_yaw
+        calibration.neutral_roll = neutral_roll
+        calibration.calibrated_at = datetime.now(timezone.utc).isoformat()
+        db.flush()
+        return {
+            "user_id": calibration.user_id,
+            "neutral_ear": calibration.neutral_ear,
+            "neutral_pitch": calibration.neutral_pitch,
+            "neutral_yaw": calibration.neutral_yaw,
+            "neutral_roll": calibration.neutral_roll,
+            "calibrated_at": calibration.calibrated_at,
+        }
+
+
+def get_focus_calibration(user_id: str) -> Optional[dict[str, float | str]]:
+    with database_session() as db:
+        calibration = db.get(FocusCalibration, user_id)
+        if calibration is None:
+            return None
+        return {
+            "user_id": calibration.user_id,
+            "neutral_ear": calibration.neutral_ear,
+            "neutral_pitch": calibration.neutral_pitch,
+            "neutral_yaw": calibration.neutral_yaw,
+            "neutral_roll": calibration.neutral_roll,
+            "calibrated_at": calibration.calibrated_at,
+        }
+
+
 def check_database() -> None:
     with engine.connect() as connection:
         connection.execute(select(text("1"))).scalar_one()
@@ -311,6 +424,10 @@ def check_database() -> None:
         required_tables = {
             "users",
             "focus_sessions",
+            "focus_calibrations",
+            "focus_runs",
+            "focus_telemetry",
+            "focus_session_events",
             "todos",
             "calendar_events",
             "summaries",
