@@ -7,11 +7,12 @@ from unittest.mock import MagicMock, patch
 
 import jwt
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.orm import sessionmaker
 
 import api.database as db_module
 from api.auth import AuthenticatedUser, create_access_token, get_jwt_issuer, get_jwt_secret
+from api.database import CalendarEvent, Summary, User
 from api.main import app
 
 
@@ -47,12 +48,20 @@ class AuthEndToEndTests(unittest.TestCase):
         endpoints = [
             ("GET", "/api/auth/me"),
             ("GET", "/auth/me"),
+            ("GET", "/sessions"),
+            ("POST", "/sessions"),
+            ("DELETE", "/sessions"),
+            ("GET", "/api/sessions"),
             ("GET", "/api/focus-sessions"),
             ("POST", "/api/focus-sessions"),
             ("DELETE", "/api/focus-sessions"),
             ("GET", "/api/todos"),
             ("POST", "/api/todos"),
             ("GET", "/api/tasks"),
+            ("GET", "/api/calendar-events"),
+            ("POST", "/api/calendar-events"),
+            ("GET", "/api/summaries"),
+            ("POST", "/api/summaries"),
             ("GET", "/api/velocity"),
             ("POST", "/api/cipher"),
             ("POST", "/api/ai-summarize"),
@@ -124,11 +133,12 @@ class AuthEndToEndTests(unittest.TestCase):
         ]
         for token in bad_tokens:
             with self.subTest(token=token[:24]):
-                response = self.client.get(
-                    "/api/focus-sessions",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-                self.assertEqual(response.status_code, 401)
+                for path in ("/sessions", "/api/focus-sessions"):
+                    response = self.client.get(
+                        path,
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    self.assertEqual(response.status_code, 401)
 
     def test_register_login_and_user_isolation(self):
         # Register User A
@@ -204,10 +214,39 @@ class AuthEndToEndTests(unittest.TestCase):
         todo_id = todo_res.json()["todo"]["id"]
 
         # Verify User A sees their session and todo, and DB user_id matches sub
-        list_a = self.client.get("/api/focus-sessions", headers={"Authorization": f"Bearer {token_a}"})
+        list_a = self.client.get("/sessions", headers={"Authorization": f"Bearer {token_a}"})
         self.assertEqual(list_a.status_code, 200)
         self.assertEqual(len(list_a.json()["sessions"]), 1)
         self.assertEqual(list_a.json()["sessions"][0]["user_id"], user_a_id)
+
+        # Verify bcrypt hash & created_at in SQLite users table
+        with self.test_session_factory() as db:
+            db_user = db.scalar(select(User).where(User.id == user_a_id))
+            self.assertIsNotNone(db_user)
+            self.assertTrue(str(db_user.password_hash).startswith("$2"))
+            self.assertIsNotNone(db_user.created_at)
+
+        # User A creates calendar event & summary, persisted under user_a_id
+        cal_res = self.client.post(
+            "/api/calendar-events",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"title": "Sprint review", "startAt": "2026-12-14T10:00:00Z"},
+        )
+        self.assertEqual(cal_res.status_code, 201)
+        self.assertEqual(cal_res.json()["event"]["userId"], user_a_id)
+
+        sum_res = self.client.post(
+            "/api/ai-summarize",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"text": "First sentence here. Second sentence follows. Third sentence concludes."},
+        )
+        self.assertEqual(sum_res.status_code, 200)
+
+        with self.test_session_factory() as db:
+            cal_row = db.scalar(select(CalendarEvent).where(CalendarEvent.user_id == user_a_id))
+            sum_row = db.scalar(select(Summary).where(Summary.user_id == user_a_id))
+            self.assertIsNotNone(cal_row)
+            self.assertIsNotNone(sum_row)
 
         # Verify User B does NOT see User A's session or todo and cannot patch User A's todo
         list_b = self.client.get("/api/focus-sessions", headers={"Authorization": f"Bearer {token_b}"})
