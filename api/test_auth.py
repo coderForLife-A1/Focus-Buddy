@@ -48,6 +48,10 @@ class AuthEndToEndTests(unittest.TestCase):
         endpoints = [
             ("GET", "/api/auth/me"),
             ("GET", "/auth/me"),
+            ("GET", "/calibration"),
+            ("POST", "/calibration"),
+            ("GET", "/api/calibration"),
+            ("POST", "/api/calibration"),
             ("GET", "/sessions"),
             ("POST", "/sessions"),
             ("DELETE", "/sessions"),

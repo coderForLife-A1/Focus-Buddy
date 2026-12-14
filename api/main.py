@@ -32,6 +32,7 @@ from api.auth import (
     get_current_user,
     register_local_user,
 )
+from api.calibration import CALIBRATION_SAMPLE_COUNT, CalibrationRunner
 from api.database import (
     FocusRun,
     FocusSession,
@@ -39,6 +40,8 @@ from api.database import (
     FocusTelemetry,
     check_database,
     database_session,
+    get_focus_calibration,
+    get_user_calibration,
     initialize_database,
 )
 from api.focus_monitor import FocusMonitor, FocusState
@@ -92,6 +95,19 @@ class TelemetryPayload(BaseModel):
     distraction_count: int
     state: str
     signature: str
+
+
+class CalibrationSamplePayload(BaseModel):
+    ear: float = Field(gt=0, le=1)
+    pitch: float = Field(ge=-90, le=90)
+    yaw: float = Field(ge=-90, le=90)
+
+
+class CalibrationPayload(BaseModel):
+    samples: list[CalibrationSamplePayload] = Field(
+        min_length=CALIBRATION_SAMPLE_COUNT,
+        max_length=CALIBRATION_SAMPLE_COUNT,
+    )
 
 
 def _utc_now_iso() -> str:
@@ -316,6 +332,55 @@ def auth_msal_exchange(request: Request, payload: MsalExchangePayload):
         return JSONResponse(status_code=200, content=result)
     except AuthError as exc:
         return _auth_error_response(exc)
+
+
+@app.get("/api/calibration")
+@app.get("/calibration")
+def read_calibration(current_user: AuthenticatedUser = Depends(get_current_user)):
+    calibration = get_user_calibration(current_user.user_id)
+    if calibration is None:
+        legacy = get_focus_calibration(current_user.user_id)
+        if legacy is not None:
+            return {
+                "user_id": legacy["user_id"],
+                "calibrated": True,
+                "baseline_ear": legacy["neutral_ear"],
+                "baseline_pitch": legacy["neutral_pitch"],
+                "baseline_yaw": legacy["neutral_yaw"],
+                "ear_threshold": max(0.18, legacy["neutral_ear"] * 0.70),
+                "yaw_tolerance": 20.0,
+                "pitch_tolerance": 18.0,
+                "updated_at": legacy["calibrated_at"],
+            }
+        return {
+            "user_id": current_user.user_id,
+            "calibrated": False,
+            "baseline_ear": 0.30,
+            "baseline_pitch": 0.0,
+            "baseline_yaw": 0.0,
+            "ear_threshold": 0.21,
+            "yaw_tolerance": 20.0,
+            "pitch_tolerance": 18.0,
+            "updated_at": None,
+        }
+    return {**calibration, "calibrated": True}
+
+
+@app.post("/api/calibration")
+@app.post("/calibration")
+def create_calibration(
+    payload: CalibrationPayload,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        calibration = CalibrationRunner.from_samples(
+            current_user.user_id,
+            [sample.model_dump() for sample in payload.samples],
+            sample_count=CALIBRATION_SAMPLE_COUNT,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {**calibration, "calibrated": True}
 
 
 @app.post("/api/sessions/start", status_code=201)

@@ -73,6 +73,17 @@ CREATE TABLE IF NOT EXISTS focus_calibrations (
   calibrated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS user_calibrations (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  baseline_ear REAL NOT NULL,
+  baseline_pitch REAL NOT NULL,
+  baseline_yaw REAL NOT NULL,
+  ear_threshold REAL NOT NULL,
+  yaw_tolerance REAL NOT NULL,
+  pitch_tolerance REAL NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS todos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

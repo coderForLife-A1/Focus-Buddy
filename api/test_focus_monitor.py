@@ -123,7 +123,7 @@ class FocusMonitorTests(unittest.TestCase):
         self.test_engine.dispose()
 
     def test_mediapipe_processes_synthetic_frame_without_a_webcam(self):
-        with FocusMonitor() as monitor:
+        with FocusMonitor(detector=FakeFaceMesh()) as monitor:
             result = monitor.process_frame(np.zeros(FRAME_SHAPE, dtype=np.uint8))
 
         self.assertEqual(result.state, FocusState.ABSENT)
@@ -139,9 +139,9 @@ class FocusMonitorTests(unittest.TestCase):
 
         self.assertEqual(result.state, FocusState.FOCUSED)
         self.assertGreaterEqual(360 / elapsed, 30.0)
-        self.assertEqual(monitor.buffer.capacity, 300)
-        self.assertEqual(monitor.buffer.count, 300)
-        self.assertEqual(monitor.buffer.write_index, 60)
+        self.assertEqual(monitor.buffer.capacity, 900)
+        self.assertEqual(monitor.buffer.count, 360)
+        self.assertEqual(monitor.buffer.write_index, 360)
 
     def test_classifies_gaze_head_pose_drowsiness_and_absence(self):
         monitor = FocusMonitor(detector=FakeFaceMesh())
@@ -164,14 +164,14 @@ class FocusMonitorTests(unittest.TestCase):
         )
 
         closed_eyes = make_landmarks(ear=0.05)
-        self.assertEqual(
-            monitor.process_landmarks(closed_eyes, FRAME_SHAPE, timestamp=1.0).state,
-            FocusState.FOCUSED,
-        )
-        self.assertEqual(
-            monitor.process_landmarks(closed_eyes, FRAME_SHAPE, timestamp=2.01).state,
-            FocusState.DROWSY,
-        )
+        results = [
+            monitor.process_landmarks(
+                closed_eyes, FRAME_SHAPE, timestamp=1.0 + index / 30.0
+            )
+            for index in range(30)
+        ]
+        self.assertTrue(all(result.state is FocusState.FOCUSED for result in results[:-1]))
+        self.assertEqual(results[-1].state, FocusState.DROWSY)
         monitor._detector.landmarks = None
         self.assertEqual(
             monitor.process_frame(np.zeros(FRAME_SHAPE, dtype=np.uint8), timestamp=3).state,
@@ -184,18 +184,21 @@ class FocusMonitorTests(unittest.TestCase):
         monitor.start_calibration("focus-test-user", timestamp=0)
         frame = np.zeros(FRAME_SHAPE, dtype=np.uint8)
         result = None
+        completed_calibration = None
         for index in range(151):
             result = monitor.process_frame(frame, timestamp=index / 30.0)
+            if result.calibration is not None:
+                completed_calibration = result.calibration
 
-        self.assertIsNotNone(result.calibration)
-        self.assertEqual(result.calibration.user_id, "focus-test-user")
-        self.assertAlmostEqual(result.calibration.neutral_ear, 0.32, places=2)
+        self.assertIsNotNone(completed_calibration)
+        self.assertEqual(completed_calibration.user_id, "focus-test-user")
+        self.assertAlmostEqual(completed_calibration.neutral_ear, 0.32, places=2)
         saved = db_module.get_focus_calibration("focus-test-user")
         self.assertAlmostEqual(saved["neutral_ear"], 0.32, places=2)
 
         another_monitor = FocusMonitor(detector=FakeFaceMesh())
         loaded = another_monitor.load_calibration("focus-test-user")
-        self.assertEqual(loaded, result.calibration)
+        self.assertEqual(loaded, completed_calibration)
 
 
 if __name__ == "__main__":

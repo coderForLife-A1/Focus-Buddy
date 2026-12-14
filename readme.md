@@ -16,7 +16,7 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 - **Frontend:** React 18, React Router, Vite, Tailwind CSS
 - **Backend:** FastAPI application with the Flask API mounted for shared route handling
 - **Persistence:** SQLite managed with SQLAlchemy; database tables are initialized and migrated automatically
-- **Local focus monitoring:** OpenCV and MediaPipe Face Mesh with EAR, head-pose/gaze classification, fixed-size NumPy buffers, and per-user calibration stored in SQLite
+- **Local focus monitoring:** OpenCV and MediaPipe Face Landmarker with EAR, solvePnP head-pose classification, fixed-size NumPy buffers, and per-user calibration stored in SQLite
 - **Session integrity:** Authenticated camera sessions with signed five-second telemetry batches, monotonic sequences, and frame/heartbeat tamper detection
 - **AI:** OpenRouter for Cipher and generated summaries, with an extractive local fallback for summaries
 - **Deployment:** Vercel routing is configured in `vercel.json`
@@ -28,7 +28,7 @@ Simple start of backend flask server which is connected with the frontend and au
 ### Requirements
 
 - Node.js 18 or later and npm
-- Python 3.10-3.12 (required by the local MediaPipe Face Mesh runtime)
+- Python 3.10-3.13 (required by the local MediaPipe Face Landmarker runtime)
 
 ### Install and run
 
@@ -39,10 +39,11 @@ Simple start of backend flask server which is connected with the frontend and au
    ```
 
    The local camera monitor is available from `api.focus_monitor.FocusMonitor`. It opens
-   MediaPipe Face Mesh when constructed without a detector; tests can inject a detector
-   or call `process_landmarks` directly without webcam access. Start per-user baseline
-   capture with `start_calibration(user_id)` and keep a neutral face in view for five
-   seconds. Use `close()` (or a context manager) to release the Face Mesh instance.
+   MediaPipe Face Landmarker when constructed without a detector and caches the model
+   under `~/.cache/focus-buddy/mediapipe`; set `FOCUSBUDDY_FACE_LANDMARKER_MODEL` to use
+   a local model asset. Tests can inject a detector or call `process_landmarks` without
+   a webcam. Calibration profiles contain 150 neutral-posture frame samples and are
+   scoped to the authenticated user.
 
 2. Create the backend environment file:
 
@@ -96,6 +97,7 @@ The local FastAPI server and Vercel Flask entry point expose the following route
 | Health | `GET /api/health` |
 | Authentication | `GET /api/auth/config`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
 | Microsoft sign-in | `GET /api/auth/msal/login`, `GET /api/auth/msal/callback`, `POST /api/auth/msal/exchange` |
+| Calibration | `GET /api/calibration`, `POST /api/calibration` |
 | Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/pause`, `POST /api/sessions/{id}/resume`, `POST /api/sessions/{id}/complete` |
 | Cipher and AI | `GET /api/ai-config`, `POST /api/ai-summarize`, `POST /api/cipher`, `POST /api/cipher/intent` |
 | Focus and insights | `GET`, `POST`, and `DELETE /api/focus-sessions`; `GET /api/velocity` |
@@ -111,6 +113,7 @@ Run the backend tests:
 
 ```bash
 python -m unittest discover -s api -p 'test_*.py'
+python -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Create a production frontend build:
