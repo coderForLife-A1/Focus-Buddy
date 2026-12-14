@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Optional, Sequence
+from urllib.request import urlretrieve
 
 import cv2
 import mediapipe as mp
 import numpy as np
 
 from api import database
+from api.calibration import CalibrationRunner
 
 
 FPS = 30
@@ -32,6 +36,10 @@ POSE_MODEL_POINTS = np.array(
     ],
     dtype=np.float64,
 )
+FACE_LANDMARKER_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/1/face_landmarker.task"
+)
 
 
 class FocusState(str, Enum):
@@ -42,20 +50,39 @@ class FocusState(str, Enum):
 
 
 STATE_CODES = {
-    FocusState.FOCUSED: 1,
-    FocusState.DISTRACTED: 2,
-    FocusState.DROWSY: 3,
-    FocusState.ABSENT: 4,
+    FocusState.FOCUSED: 0,
+    FocusState.DISTRACTED: 1,
+    FocusState.DROWSY: 2,
+    FocusState.ABSENT: 3,
 }
 
 
 @dataclass(frozen=True)
 class Calibration:
     user_id: str
-    neutral_ear: float
-    neutral_pitch: float
-    neutral_yaw: float
-    neutral_roll: float
+    baseline_ear: float
+    baseline_pitch: float
+    baseline_yaw: float
+    ear_threshold: float = 0.21
+    yaw_tolerance: float = 20.0
+    pitch_tolerance: float = 18.0
+    updated_at: Optional[str] = None
+
+    @property
+    def neutral_ear(self) -> float:
+        return self.baseline_ear
+
+    @property
+    def neutral_pitch(self) -> float:
+        return self.baseline_pitch
+
+    @property
+    def neutral_yaw(self) -> float:
+        return self.baseline_yaw
+
+    @property
+    def neutral_roll(self) -> float:
+        return 0.0
 
 
 @dataclass(frozen=True)
@@ -72,20 +99,26 @@ class FrameResult:
 class FocusBuffer:
     """Fixed-capacity frame history; writing a frame never grows Python lists."""
 
-    def __init__(self, fps: int = FPS, window_seconds: int = 10):
+    def __init__(self, fps: int = FPS, window_seconds: int = 30):
         if fps <= 0 or window_seconds <= 0:
             raise ValueError("fps and window_seconds must be positive")
         self.capacity = fps * window_seconds
         self.timestamps = np.zeros(self.capacity, dtype=np.float64)
+        self.ear = np.zeros(self.capacity, dtype=np.float32)
         self.ear_left = np.zeros(self.capacity, dtype=np.float32)
         self.ear_right = np.zeros(self.capacity, dtype=np.float32)
         self.pitch = np.zeros(self.capacity, dtype=np.float32)
         self.yaw = np.zeros(self.capacity, dtype=np.float32)
         self.roll = np.zeros(self.capacity, dtype=np.float32)
         self.state = np.zeros(self.capacity, dtype=np.uint8)
+        self.state_codes = self.state
         self.face_present = np.zeros(self.capacity, dtype=np.uint8)
-        self.write_index = 0
+        self.idx = 0
         self.count = 0
+
+    @property
+    def write_index(self) -> int:
+        return self.idx
 
     def write(
         self,
@@ -97,18 +130,68 @@ class FocusBuffer:
         yaw: Optional[float] = None,
         roll: Optional[float] = None,
     ) -> None:
-        index = self.write_index
+        index = self.idx
         self.timestamps[index] = timestamp
         self.ear_left[index] = np.nan if ear_left is None else ear_left
         self.ear_right[index] = np.nan if ear_right is None else ear_right
+        self.ear[index] = (
+            np.nan
+            if ear_left is None or ear_right is None
+            else (ear_left + ear_right) / 2.0
+        )
         self.pitch[index] = np.nan if pitch is None else pitch
         self.yaw[index] = np.nan if yaw is None else yaw
         self.roll[index] = np.nan if roll is None else roll
         self.state[index] = STATE_CODES[state]
         self.face_present[index] = state is not FocusState.ABSENT
-        self.write_index = (index + 1) % self.capacity
+        self.idx = (index + 1) % self.capacity
         self.count = min(self.count + 1, self.capacity)
 
+    def get_window_metrics(self) -> dict:
+        """Return vectorized summaries for the populated ring-buffer window."""
+        state_counts = {state.name: 0 for state in FocusState}
+        if self.count == 0:
+            return {
+                "frame_count": 0,
+                "focus_ratio": 0.0,
+                "average_ear": None,
+                "distraction_count": 0,
+                "state_distribution": state_counts,
+            }
+
+        oldest = (self.idx - self.count) % self.capacity
+        first_length = min(self.count, self.capacity - oldest)
+        slices = (slice(oldest, oldest + first_length),)
+        if first_length < self.count:
+            slices += (slice(0, self.count - first_length),)
+
+        focused = sum(
+            int(np.count_nonzero(self.state[part] == STATE_CODES[FocusState.FOCUSED]))
+            for part in slices
+        )
+        distracted = sum(
+            int(np.count_nonzero(self.state[part] == STATE_CODES[FocusState.DISTRACTED]))
+            for part in slices
+        )
+        ear_sum = 0.0
+        ear_count = 0
+        for part in slices:
+            state_values = self.state[part]
+            for state in FocusState:
+                state_counts[state.name] += int(
+                    np.count_nonzero(state_values == STATE_CODES[state])
+                )
+            ear_values = self.ear[part]
+            valid_ear = np.isfinite(ear_values) & (self.face_present[part] != 0)
+            ear_sum += float(np.sum(ear_values, where=valid_ear))
+            ear_count += int(np.count_nonzero(valid_ear))
+        return {
+            "frame_count": self.count,
+            "focus_ratio": focused / self.count,
+            "average_ear": ear_sum / ear_count if ear_count else None,
+            "distraction_count": distracted,
+            "state_distribution": state_counts,
+        }
 
 class FocusMonitor:
     """OpenCV/MediaPipe face monitor with a camera-free landmark entry point."""
@@ -119,7 +202,7 @@ class FocusMonitor:
         detector=None,
         calibration: Optional[Calibration] = None,
         fps: int = FPS,
-        window_seconds: int = 10,
+        window_seconds: int = 30,
         yaw_threshold: float = 20.0,
         pitch_threshold: float = 18.0,
         roll_threshold: float = 20.0,
@@ -134,25 +217,14 @@ class FocusMonitor:
         self.gaze_threshold = gaze_threshold
         self.drowsy_seconds = drowsy_seconds
         self.calibration = calibration
-        self._detector = (
-            detector
-            if detector is not None
-            else mp.solutions.face_mesh.FaceMesh(
-                static_image_mode=False,
-                max_num_faces=1,
-                refine_landmarks=True,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5,
-            )
-        )
+        self._detector = detector if detector is not None else self._create_detector()
         self._owns_detector = detector is None
+        self._last_task_timestamp_ms = -1
         self._camera_shape = None
         self._camera_matrix = None
-        self._low_ear_since: Optional[float] = None
+        self._low_ear_frames = 0
         self._calibrating_user: Optional[str] = None
-        self._calibration_started_at: Optional[float] = None
-        self._calibration_last_sample_at: Optional[float] = None
-        self._calibration_buffer: Optional[FocusBuffer] = None
+        self._calibration_runner: Optional[CalibrationRunner] = None
 
     def close(self) -> None:
         if self._owns_detector:
@@ -164,16 +236,79 @@ class FocusMonitor:
     def __exit__(self, *_exc_info) -> None:
         self.close()
 
+    @staticmethod
+    def _model_path() -> Path:
+        configured_path = Path(
+            os.environ.get(
+                "FOCUSBUDDY_FACE_LANDMARKER_MODEL",
+                str(Path.home() / ".cache" / "focus-buddy" / "mediapipe" / "face_landmarker.task"),
+            )
+        ).expanduser()
+        if configured_path.is_file() and configured_path.stat().st_size:
+            return configured_path
+
+        configured_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = configured_path.with_suffix(".task.download")
+        try:
+            urlretrieve(FACE_LANDMARKER_MODEL_URL, temporary_path)
+            if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
+                raise RuntimeError("Downloaded MediaPipe face model is empty")
+            temporary_path.replace(configured_path)
+        except Exception:
+            temporary_path.unlink(missing_ok=True)
+            raise
+        return configured_path
+
+    @classmethod
+    def _create_detector(cls):
+        if hasattr(mp, "solutions"):
+            return mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+
+        from mediapipe.tasks import python as mp_tasks
+        from mediapipe.tasks.python import vision as mp_vision
+
+        options = mp_vision.FaceLandmarkerOptions(
+            base_options=mp_tasks.BaseOptions(model_asset_path=str(cls._model_path())),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        return mp_vision.FaceLandmarker.create_from_options(options)
+
     def load_calibration(self, user_id: str) -> Optional[Calibration]:
-        record = database.get_focus_calibration(user_id)
+        record = database.get_user_calibration(user_id)
         if record is None:
-            return None
+            legacy = database.get_focus_calibration(user_id)
+            if legacy is None:
+                self.calibration = None
+                return None
+            record = {
+                "user_id": legacy["user_id"],
+                "baseline_ear": legacy["neutral_ear"],
+                "baseline_pitch": legacy["neutral_pitch"],
+                "baseline_yaw": legacy["neutral_yaw"],
+                "ear_threshold": max(0.18, legacy["neutral_ear"] * 0.70),
+                "yaw_tolerance": self.yaw_threshold,
+                "pitch_tolerance": self.pitch_threshold,
+                "updated_at": legacy["calibrated_at"],
+            }
         self.calibration = Calibration(
             user_id=record["user_id"],
-            neutral_ear=record["neutral_ear"],
-            neutral_pitch=record["neutral_pitch"],
-            neutral_yaw=record["neutral_yaw"],
-            neutral_roll=record["neutral_roll"],
+            baseline_ear=record["baseline_ear"],
+            baseline_pitch=record["baseline_pitch"],
+            baseline_yaw=record["baseline_yaw"],
+            ear_threshold=record["ear_threshold"],
+            yaw_tolerance=record["yaw_tolerance"],
+            pitch_tolerance=record["pitch_tolerance"],
+            updated_at=record["updated_at"],
         )
         return self.calibration
 
@@ -182,13 +317,8 @@ class FocusMonitor:
             raise ValueError("user_id must not be empty")
         if self._calibrating_user is not None:
             raise RuntimeError("A focus calibration is already in progress")
-        started_at = time.monotonic() if timestamp is None else timestamp
         self._calibrating_user = user_id
-        self._calibration_started_at = started_at
-        self._calibration_last_sample_at = None
-        self._calibration_buffer = FocusBuffer(
-            fps=self.fps, window_seconds=CALIBRATION_FRAMES // FPS
-        )
+        self._calibration_runner = CalibrationRunner(user_id)
 
     def process_frame(self, frame: np.ndarray, *, timestamp: Optional[float] = None) -> FrameResult:
         if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
@@ -197,15 +327,28 @@ class FocusMonitor:
             raise ValueError("frame must not be empty")
 
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        detection = self._detector.process(rgb_frame)
-        faces = getattr(detection, "multi_face_landmarks", None)
+        if hasattr(self._detector, "detect_for_video"):
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            frame_time_ms = int(
+                (time.monotonic() if timestamp is None else timestamp) * 1000
+            )
+            frame_time_ms = max(self._last_task_timestamp_ms + 1, frame_time_ms)
+            self._last_task_timestamp_ms = frame_time_ms
+            detection = self._detector.detect_for_video(image, frame_time_ms)
+            faces = getattr(detection, "face_landmarks", None)
+        elif hasattr(self._detector, "detect"):
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            detection = self._detector.detect(image)
+            faces = getattr(detection, "face_landmarks", None)
+        else:
+            detection = self._detector.process(rgb_frame)
+            faces = getattr(detection, "multi_face_landmarks", None)
         if not faces:
             return self._record_absent(time.monotonic() if timestamp is None else timestamp)
-        return self.process_landmarks(
-            faces[0].landmark,
-            frame.shape,
-            timestamp=timestamp,
-        )
+        detected_landmarks = faces[0]
+        if hasattr(detected_landmarks, "landmark"):
+            detected_landmarks = detected_landmarks.landmark
+        return self.process_landmarks(detected_landmarks, frame.shape, timestamp=timestamp)
 
     def process_landmarks(
         self,
@@ -231,11 +374,12 @@ class FocusMonitor:
         average_ear = (ear_left + ear_right) / 2.0
 
         if average_ear < self._ear_threshold():
-            if self._low_ear_since is None:
-                self._low_ear_since = now
-            drowsy = now - self._low_ear_since >= self.drowsy_seconds
+            self._low_ear_frames += 1
+            drowsy = self._low_ear_frames >= max(
+                1, int(round(self.fps * self.drowsy_seconds))
+            )
         else:
-            self._low_ear_since = None
+            self._low_ear_frames = 0
             drowsy = False
 
         if drowsy:
@@ -247,7 +391,7 @@ class FocusMonitor:
 
         self.buffer.write(now, state, ear_left, ear_right, pitch, yaw, roll)
         completed_calibration = self._record_calibration(
-            now, average_ear, pitch, yaw, roll
+            average_ear, pitch, yaw, roll
         )
         return FrameResult(state, ear_left, ear_right, pitch, yaw, roll, completed_calibration)
 
@@ -308,22 +452,24 @@ class FocusMonitor:
         return float(angles[0]), float(angles[1]), float(angles[2])
 
     def _ear_threshold(self) -> float:
-        baseline = self.calibration.neutral_ear if self.calibration else 0.30
-        return max(0.18, baseline * 0.70)
+        return self.calibration.ear_threshold if self.calibration else 0.21
 
     def _is_distracted(
         self, points: np.ndarray, pitch: float, yaw: float, roll: float
     ) -> bool:
         if self.calibration is None:
-            neutral_pitch = neutral_yaw = neutral_roll = 0.0
+            neutral_pitch = neutral_yaw = 0.0
+            pitch_tolerance = self.pitch_threshold
+            yaw_tolerance = self.yaw_threshold
         else:
-            neutral_pitch = self.calibration.neutral_pitch
-            neutral_yaw = self.calibration.neutral_yaw
-            neutral_roll = self.calibration.neutral_roll
+            neutral_pitch = self.calibration.baseline_pitch
+            neutral_yaw = self.calibration.baseline_yaw
+            pitch_tolerance = self.calibration.pitch_tolerance
+            yaw_tolerance = self.calibration.yaw_tolerance
         if (
-            abs(pitch - neutral_pitch) > self.pitch_threshold
-            or abs(yaw - neutral_yaw) > self.yaw_threshold
-            or abs(roll - neutral_roll) > self.roll_threshold
+            abs(pitch - neutral_pitch) > pitch_tolerance
+            or abs(yaw - neutral_yaw) > yaw_tolerance
+            or abs(roll) > self.roll_threshold
         ):
             return True
 
@@ -345,62 +491,44 @@ class FocusMonitor:
         return float((iris_x - first_x) / (second_x - first_x))
 
     def _record_absent(self, timestamp: float) -> FrameResult:
-        self._low_ear_since = None
+        self._low_ear_frames = 0
         self.buffer.write(timestamp, FocusState.ABSENT)
-        completed_calibration = self._record_calibration(timestamp, None, None, None, None)
+        completed_calibration = self._record_calibration(None, None, None, None)
         return FrameResult(FocusState.ABSENT, calibration=completed_calibration)
 
     def _record_calibration(
         self,
-        timestamp: float,
         ear: Optional[float],
         pitch: Optional[float],
         yaw: Optional[float],
         roll: Optional[float],
     ) -> Optional[Calibration]:
-        if self._calibrating_user is None:
+        if self._calibrating_user is None or self._calibration_runner is None:
             return None
         if (
             ear is not None
             and pitch is not None
             and yaw is not None
             and roll is not None
-            and (
-                self._calibration_last_sample_at is None
-                or timestamp - self._calibration_last_sample_at >= 1.0 / self.fps
-            )
+            and ear >= self._ear_threshold()
+            and abs(pitch) <= self.pitch_threshold
+            and abs(yaw) <= self.yaw_threshold
+            and abs(roll) <= self.roll_threshold
         ):
-            self._calibration_buffer.write(
-                timestamp,
-                FocusState.FOCUSED,
-                ear,
-                ear,
-                pitch,
-                yaw,
-                roll,
-            )
-            self._calibration_last_sample_at = timestamp
+            self._calibration_runner.add_sample(ear=ear, pitch=pitch, yaw=yaw)
 
-        if timestamp - self._calibration_started_at < CALIBRATION_SECONDS:
+        if self._calibration_runner.sample_count < CALIBRATION_FRAMES:
             return None
-        if self._calibration_buffer.count == 0:
-            self._clear_calibration()
-            raise RuntimeError("Calibration finished without any face landmarks")
-
-        samples = self._calibration_buffer.count
+        profile = self._calibration_runner.finish()
         calibration = Calibration(
-            user_id=self._calibrating_user,
-            neutral_ear=float(np.nanmean(self._calibration_buffer.ear_left[:samples])),
-            neutral_pitch=float(np.nanmean(self._calibration_buffer.pitch[:samples])),
-            neutral_yaw=float(np.nanmean(self._calibration_buffer.yaw[:samples])),
-            neutral_roll=float(np.nanmean(self._calibration_buffer.roll[:samples])),
-        )
-        database.save_focus_calibration(
-            calibration.user_id,
-            neutral_ear=calibration.neutral_ear,
-            neutral_pitch=calibration.neutral_pitch,
-            neutral_yaw=calibration.neutral_yaw,
-            neutral_roll=calibration.neutral_roll,
+            user_id=profile["user_id"],
+            baseline_ear=profile["baseline_ear"],
+            baseline_pitch=profile["baseline_pitch"],
+            baseline_yaw=profile["baseline_yaw"],
+            ear_threshold=profile["ear_threshold"],
+            yaw_tolerance=profile["yaw_tolerance"],
+            pitch_tolerance=profile["pitch_tolerance"],
+            updated_at=profile["updated_at"],
         )
         self.calibration = calibration
         self._clear_calibration()
@@ -408,6 +536,4 @@ class FocusMonitor:
 
     def _clear_calibration(self) -> None:
         self._calibrating_user = None
-        self._calibration_started_at = None
-        self._calibration_last_sample_at = None
-        self._calibration_buffer = None
+        self._calibration_runner = None

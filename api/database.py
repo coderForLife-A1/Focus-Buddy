@@ -153,6 +153,21 @@ class FocusCalibration(Base):
     calibrated_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
+class UserCalibration(Base):
+    __tablename__ = "user_calibrations"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    baseline_ear: Mapped[float] = mapped_column(Float, nullable=False)
+    baseline_pitch: Mapped[float] = mapped_column(Float, nullable=False)
+    baseline_yaw: Mapped[float] = mapped_column(Float, nullable=False)
+    ear_threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    yaw_tolerance: Mapped[float] = mapped_column(Float, nullable=False)
+    pitch_tolerance: Mapped[float] = mapped_column(Float, nullable=False)
+    updated_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
 class Todo(Base):
     __tablename__ = "todos"
     __table_args__ = (
@@ -417,6 +432,80 @@ def get_focus_calibration(user_id: str) -> Optional[dict[str, float | str]]:
         }
 
 
+def save_user_calibration(
+    user_id: str,
+    *,
+    baseline_ear: float,
+    baseline_pitch: float,
+    baseline_yaw: float,
+    ear_threshold: float,
+    yaw_tolerance: float,
+    pitch_tolerance: float,
+) -> dict[str, float | str]:
+    with database_session() as db:
+        if db.get(User, user_id) is None:
+            raise ValueError(f"Cannot save calibration for unknown user: {user_id}")
+
+        updated_at = datetime.now(timezone.utc).isoformat()
+        calibration = db.get(UserCalibration, user_id)
+        if calibration is None:
+            calibration = UserCalibration(user_id=user_id)
+            db.add(calibration)
+        calibration.baseline_ear = baseline_ear
+        calibration.baseline_pitch = baseline_pitch
+        calibration.baseline_yaw = baseline_yaw
+        calibration.ear_threshold = ear_threshold
+        calibration.yaw_tolerance = yaw_tolerance
+        calibration.pitch_tolerance = pitch_tolerance
+        calibration.updated_at = updated_at
+
+        # Keep the original session-calibration record readable by existing clients.
+        legacy = db.get(FocusCalibration, user_id)
+        if legacy is None:
+            legacy = FocusCalibration(
+                user_id=user_id,
+                neutral_ear=baseline_ear,
+                neutral_pitch=baseline_pitch,
+                neutral_yaw=baseline_yaw,
+                neutral_roll=0.0,
+                calibrated_at=updated_at,
+            )
+            db.add(legacy)
+        else:
+            legacy.neutral_ear = baseline_ear
+            legacy.neutral_pitch = baseline_pitch
+            legacy.neutral_yaw = baseline_yaw
+            legacy.calibrated_at = updated_at
+        db.flush()
+        return {
+            "user_id": calibration.user_id,
+            "baseline_ear": calibration.baseline_ear,
+            "baseline_pitch": calibration.baseline_pitch,
+            "baseline_yaw": calibration.baseline_yaw,
+            "ear_threshold": calibration.ear_threshold,
+            "yaw_tolerance": calibration.yaw_tolerance,
+            "pitch_tolerance": calibration.pitch_tolerance,
+            "updated_at": calibration.updated_at,
+        }
+
+
+def get_user_calibration(user_id: str) -> Optional[dict[str, float | str]]:
+    with database_session() as db:
+        calibration = db.get(UserCalibration, user_id)
+        if calibration is None:
+            return None
+        return {
+            "user_id": calibration.user_id,
+            "baseline_ear": calibration.baseline_ear,
+            "baseline_pitch": calibration.baseline_pitch,
+            "baseline_yaw": calibration.baseline_yaw,
+            "ear_threshold": calibration.ear_threshold,
+            "yaw_tolerance": calibration.yaw_tolerance,
+            "pitch_tolerance": calibration.pitch_tolerance,
+            "updated_at": calibration.updated_at,
+        }
+
+
 def check_database() -> None:
     with engine.connect() as connection:
         connection.execute(select(text("1"))).scalar_one()
@@ -425,6 +514,8 @@ def check_database() -> None:
             "users",
             "focus_sessions",
             "focus_calibrations",
+            "user_calibrations",
+            "user_calibrations",
             "focus_runs",
             "focus_telemetry",
             "focus_session_events",
