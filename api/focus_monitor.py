@@ -120,6 +120,10 @@ class FocusBuffer:
     def write_index(self) -> int:
         return self.idx
 
+    def clear(self) -> None:
+        self.idx = 0
+        self.count = 0
+
     def write(
         self,
         timestamp: float,

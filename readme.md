@@ -98,14 +98,14 @@ The local FastAPI server and Vercel Flask entry point expose the following route
 | Authentication | `GET /api/auth/config`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
 | Microsoft sign-in | `GET /api/auth/msal/login`, `GET /api/auth/msal/callback`, `POST /api/auth/msal/exchange` |
 | Calibration | `GET /api/calibration`, `POST /api/calibration` |
-| Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/pause`, `POST /api/sessions/{id}/resume`, `POST /api/sessions/{id}/complete` |
+| Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/complete` |
 | Cipher and AI | `GET /api/ai-config`, `POST /api/ai-summarize`, `POST /api/cipher`, `POST /api/cipher/intent` |
 | Focus and insights | `GET`, `POST`, and `DELETE /api/focus-sessions`; `GET /api/velocity` |
 | Tasks | `GET` and `POST /api/todos`; `PATCH` and `DELETE /api/todos/{id}` |
 | Task aliases | `GET` and `POST /api/tasks`; `PATCH` and `DELETE /api/tasks/{id}` |
 
 Authenticated API requests use bearer tokens. Task and focus-session data is scoped to the signed-in account.
-The focus monitor starts a per-user calibration when no saved baseline exists, then accepts signed HMAC-SHA256 metric batches with strictly increasing sequence numbers. Frame gaps, repeated/frozen frames, invalid signatures, and replayed batches are persisted as tampering events with the session's user ID.
+The focus monitor starts a per-user calibration when no saved baseline exists, then accepts signed HMAC-SHA256 metric batches with strictly increasing sequence numbers. The session producer receives its per-session `hmac_secret` once from the authenticated start response; each five-second batch signs `session_id`, `seq`, millisecond `timestamp`, focused/distracted/drowsy/absent seconds, `avg_ear`, and `tamper_flags`. Signatures use UTF-8 fields separated by `|`, with durations formatted to three decimal places, `avg_ear` to five decimal places, and `tamper_flags` serialized as compact JSON. The backend persists the secret and aggregates in SQLite, rejects invalid signatures/replays with `403`, and marks sustained frozen frames or telemetry gaps over eight seconds as tampering. Tampered sessions cannot receive further focus credit and remain tampered when finalized.
 
 ## Tests and Build
 

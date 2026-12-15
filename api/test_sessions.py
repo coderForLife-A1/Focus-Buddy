@@ -1,6 +1,9 @@
 import base64
+import hashlib
+import hmac
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -98,19 +101,23 @@ class FocusSessionApiTests(unittest.TestCase):
 
     def signed_telemetry(self, run, sequence=1, **metrics):
         payload = {
-            "sequence": sequence,
-            "focus_score": 80.25,
-            "ear_average": 0.31234,
-            "distraction_count": 2,
-            "state": "FOCUSED",
+            "session_id": run["session_id"],
+            "seq": sequence,
+            "timestamp": int(time.time() * 1000) + sequence,
+            "focused_seconds": 4,
+            "distracted_seconds": 1,
+            "drowsy_seconds": 0,
+            "absent_seconds": 0,
+            "avg_ear": 0.31234,
+            "tamper_flags": [],
         }
         payload.update(metrics)
-        import hashlib
-        import hmac
 
         payload["signature"] = hmac.new(
-            run["secret"].encode(),
-            telemetry_signing_bytes(main_module.TelemetryPayload(**payload, signature="")),
+            run["hmac_secret"].encode(),
+            telemetry_signing_bytes(
+                main_module.TelemetryPayload(**payload, signature="")
+            ),
             hashlib.sha256,
         ).hexdigest()
         return payload
@@ -127,9 +134,9 @@ class FocusSessionApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["state"], "ACTIVE")
-        self.assertEqual(response.json()["focus_score"], 80.25)
+        self.assertEqual(response.json()["focus_score"], 80.0)
         self.assertEqual(response.json()["ear_average"], 0.31234)
-        self.assertEqual(response.json()["distraction_count"], 2)
+        self.assertEqual(response.json()["distraction_count"], 0)
 
         completed = self.client.post(
             f"/api/sessions/{run['session_id']}/complete",
@@ -145,8 +152,9 @@ class FocusSessionApiTests(unittest.TestCase):
                 select(FocusTelemetry).where(FocusTelemetry.run_id == run["session_id"])
             )
             self.assertEqual(saved_session.user_id, self.user_id)
-            self.assertEqual(saved_session.focus_rate, 80.25)
-            self.assertEqual(saved_session.distraction_count, 2)
+            self.assertEqual(saved_session.focus_rate, 80.0)
+            self.assertEqual(saved_session.distraction_count, 0)
+            self.assertEqual(saved_session.final_state, "COMPLETED")
             self.assertEqual(saved_run.state, "COMPLETED")
             self.assertEqual(stored_batch.user_id, self.user_id)
             self.assertEqual(stored_batch.ear_average, 0.31234)
@@ -160,9 +168,10 @@ class FocusSessionApiTests(unittest.TestCase):
             headers=self.headers,
             json=bad_payload,
         )
-        self.assertEqual(bad_response.status_code, 401)
+        self.assertEqual(bad_response.status_code, 403)
 
         sequence_run = self.start_run()
+        main_module.ACTIVE_SESSIONS[sequence_run["session_id"]]["started_monotonic"] -= 6
         good_payload = self.signed_telemetry(sequence_run)
         accepted = self.client.post(
             f"/api/sessions/{sequence_run['session_id']}/telemetry",
@@ -175,7 +184,7 @@ class FocusSessionApiTests(unittest.TestCase):
             headers=self.headers,
             json=good_payload,
         )
-        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.status_code, 403)
 
         with self.session_factory() as db:
             events = db.scalars(
@@ -201,18 +210,19 @@ class FocusSessionApiTests(unittest.TestCase):
             ).isoformat()
 
         measured_batches = [
-            (60.5, 0.25, 1, "DISTRACTED"),
-            (80.25, 0.31234, 2, "FOCUSED"),
-            (99.5, 0.34, 0, "FOCUSED"),
+            (3, 2, 0.25, "DISTRACTED"),
+            (4, 1, 0.31234, "FOCUSED"),
+            (5, 0, 0.34, "FOCUSED"),
         ]
-        for sequence, (score, ear, distractions, state) in enumerate(measured_batches, start=1):
+        runtime = main_module.ACTIVE_SESSIONS[run["session_id"]]
+        for sequence, (focused, distracted, ear, state) in enumerate(measured_batches, start=1):
+            runtime["last_focus_state"] = state
             payload = self.signed_telemetry(
                 run,
                 sequence,
-                focus_score=score,
-                ear_average=ear,
-                distraction_count=distractions,
-                state=state,
+                focused_seconds=focused,
+                distracted_seconds=distracted,
+                avg_ear=ear,
             )
             response = self.client.post(
                 f"/api/sessions/{run['session_id']}/telemetry",
@@ -227,13 +237,12 @@ class FocusSessionApiTests(unittest.TestCase):
             json=self.signed_telemetry(
                 run,
                 3,
-                focus_score=99.5,
-                ear_average=0.34,
-                distraction_count=0,
-                state="FOCUSED",
+                focused_seconds=5,
+                distracted_seconds=0,
+                avg_ear=0.34,
             ),
         )
-        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.status_code, 403)
 
         completed = self.client.post(
             f"/api/sessions/{run['session_id']}/complete",
@@ -260,18 +269,29 @@ class FocusSessionApiTests(unittest.TestCase):
             ).all()
 
         self.assertEqual(saved_session.user_id, self.user_id)
-        self.assertAlmostEqual(saved_session.focus_rate, sum(row[0] for row in measured_batches) / 3)
-        self.assertEqual(saved_session.distraction_count, 3)
+        self.assertAlmostEqual(saved_session.focus_rate, 80.0)
+        self.assertEqual(saved_session.distraction_count, 0)
         self.assertAlmostEqual(saved_run.focus_score, saved_session.focus_rate)
-        self.assertAlmostEqual(saved_run.ear_average, sum(row[1] for row in measured_batches) / 3)
+        self.assertAlmostEqual(
+            saved_run.ear_average,
+            sum((focused + distracted) * ear for focused, distracted, ear, _ in measured_batches)
+            / 15,
+        )
         self.assertEqual(
             [
                 (row.sequence, row.focus_score, row.ear_average, row.distraction_count, row.state, row.user_id)
                 for row in rows
             ],
             [
-                (sequence, *metrics, self.user_id)
-                for sequence, metrics in enumerate(measured_batches, start=1)
+                (sequence, score, ear, 0, state, self.user_id)
+                for sequence, (score, ear, state) in enumerate(
+                    (
+                        (60.0, 0.25, "DISTRACTED"),
+                        (70.0, 0.31234, "FOCUSED"),
+                        (80.0, 0.34, "FOCUSED"),
+                    ),
+                    start=1,
+                )
             ],
         )
         self.assertEqual([event.details for event in tampering], ["invalid_telemetry_sequence"])
@@ -291,6 +311,15 @@ class FocusSessionApiTests(unittest.TestCase):
                 json=image_payload,
             )
             self.assertEqual(response.status_code, 200, response.text)
+        frozen_frame_count = response.json()["frame_count"]
+        blocked_frame = self.client.post(
+            f"/api/sessions/{frozen_run['session_id']}/frame",
+            headers=self.headers,
+            json=image_payload,
+        )
+        self.assertEqual(blocked_frame.status_code, 200, blocked_frame.text)
+        self.assertEqual(blocked_frame.json()["state"], "TAMPERED")
+        self.assertEqual(blocked_frame.json()["frame_count"], frozen_frame_count)
 
         heartbeat_run = self.start_run()
         main_module.ACTIVE_SESSIONS[heartbeat_run["session_id"]]["started_monotonic"] -= 6
@@ -300,7 +329,7 @@ class FocusSessionApiTests(unittest.TestCase):
             json=self.signed_telemetry(heartbeat_run),
         )
         self.assertEqual(accepted.status_code, 200)
-        main_module.ACTIVE_SESSIONS[heartbeat_run["session_id"]]["last_frame_monotonic"] -= (
+        main_module.ACTIVE_SESSIONS[heartbeat_run["session_id"]]["last_telemetry_monotonic"] -= (
             main_module.HEARTBEAT_TIMEOUT_SECONDS + 1
         )
         status = self.client.get(

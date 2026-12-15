@@ -85,6 +85,7 @@ class FocusSession(Base):
     focus_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     focus_rate: Mapped[float] = mapped_column(Float, nullable=False)
     distraction_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    final_state: Mapped[str] = mapped_column(String, nullable=False, default="COMPLETED")
     created_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
@@ -97,12 +98,18 @@ class FocusRun(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     state: Mapped[str] = mapped_column(String, nullable=False)
+    tamper_reason: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     started_at: Mapped[str] = mapped_column(String, nullable=False)
     ended_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     last_heartbeat_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    hmac_secret: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     focus_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     ear_average: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    focused_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    distracted_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    drowsy_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    absent_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     distraction_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     focused_frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -124,6 +131,12 @@ class FocusTelemetry(Base):
     distraction_count: Mapped[int] = mapped_column(Integer, nullable=False)
     state: Mapped[str] = mapped_column(String, nullable=False)
     received_at: Mapped[str] = mapped_column(String, nullable=False)
+    timestamp: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    focused_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    distracted_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    drowsy_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    absent_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    tamper_flags: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
 
 
 class FocusSessionEvent(Base):
@@ -334,11 +347,44 @@ def initialize_database(database_engine: Engine = engine) -> None:
             )
             _migrate_user_scoped_table(connection, "focus_sessions")
             _migrate_user_scoped_table(connection, "todos")
+            _migrate_focus_run_tables(connection)
 
         for table in Base.metadata.tables.values():
             for index in table.indexes:
                 index.create(bind=database_engine, checkfirst=True)
         _initialized_engines.add(engine_key)
+
+
+def _migrate_focus_run_tables(connection) -> None:
+    inspector = inspect(connection)
+    migrations = {
+        "focus_runs": {
+            "hmac_secret": "TEXT",
+            "tamper_reason": "TEXT",
+            "focused_seconds": "REAL NOT NULL DEFAULT 0",
+            "distracted_seconds": "REAL NOT NULL DEFAULT 0",
+            "drowsy_seconds": "REAL NOT NULL DEFAULT 0",
+            "absent_seconds": "REAL NOT NULL DEFAULT 0",
+        },
+        "focus_sessions": {
+            "final_state": "TEXT NOT NULL DEFAULT 'COMPLETED'",
+        },
+        "focus_telemetry": {
+            "timestamp": "INTEGER",
+            "focused_seconds": "REAL NOT NULL DEFAULT 0",
+            "distracted_seconds": "REAL NOT NULL DEFAULT 0",
+            "drowsy_seconds": "REAL NOT NULL DEFAULT 0",
+            "absent_seconds": "REAL NOT NULL DEFAULT 0",
+            "tamper_flags": "TEXT NOT NULL DEFAULT '[]'",
+        },
+    }
+    for table_name, columns in migrations.items():
+        existing = {column["name"] for column in inspector.get_columns(table_name)}
+        for column_name, definition in columns.items():
+            if column_name not in existing:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
+                )
 
 
 @contextmanager
