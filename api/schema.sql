@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS focus_sessions (
   focus_ms INTEGER NOT NULL CHECK (focus_ms >= 0),
   focus_rate REAL NOT NULL CHECK (focus_rate >= 0 AND focus_rate <= 100),
   distraction_count INTEGER NOT NULL CHECK (distraction_count >= 0),
+  final_state TEXT NOT NULL DEFAULT 'COMPLETED',
   created_at TEXT NOT NULL,
   UNIQUE (user_id, client_session_id)
 );
@@ -34,9 +35,15 @@ CREATE TABLE IF NOT EXISTS focus_runs (
   started_at TEXT NOT NULL,
   ended_at TEXT,
   last_heartbeat_at TEXT,
+  hmac_secret TEXT,
+  tamper_reason TEXT,
   sequence INTEGER NOT NULL DEFAULT 0,
   focus_score REAL NOT NULL DEFAULT 0,
   ear_average REAL NOT NULL DEFAULT 0,
+  focused_seconds REAL NOT NULL DEFAULT 0,
+  distracted_seconds REAL NOT NULL DEFAULT 0,
+  drowsy_seconds REAL NOT NULL DEFAULT 0,
+  absent_seconds REAL NOT NULL DEFAULT 0,
   distraction_count INTEGER NOT NULL DEFAULT 0,
   frame_count INTEGER NOT NULL DEFAULT 0,
   focused_frame_count INTEGER NOT NULL DEFAULT 0
@@ -52,6 +59,12 @@ CREATE TABLE IF NOT EXISTS focus_telemetry (
   distraction_count INTEGER NOT NULL,
   state TEXT NOT NULL,
   received_at TEXT NOT NULL,
+  timestamp INTEGER,
+  focused_seconds REAL NOT NULL DEFAULT 0,
+  distracted_seconds REAL NOT NULL DEFAULT 0,
+  drowsy_seconds REAL NOT NULL DEFAULT 0,
+  absent_seconds REAL NOT NULL DEFAULT 0,
+  tamper_flags TEXT NOT NULL DEFAULT '[]',
   UNIQUE (run_id, sequence)
 );
 
