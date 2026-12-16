@@ -23,7 +23,7 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 
 ## Getting Started
 
-Simple start of backend flask server which is connected with the frontend and authentication. For easy access check the vercel deployment orelse for running the local build follow the steps below.
+Simple start of backend flask server which is connected with the frontend and authentication. For easy access check the vercel deployment or else for running the local build follow the steps below.
 
 ### Requirements
 
