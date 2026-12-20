@@ -2,7 +2,7 @@
 
 Focus Buddy is a productivity workspace for focused work, task planning, and personal progress tracking. Its Cipher command assistant brings timer controls and AI-powered help into a single dashboard.
 
-## What You Can Do
+## What Can Be Done
 
 - **Focus with Cipher:** Use a built-in focus timer, enter commands, or enable supported browser speech recognition and say “Hey Cipher.”
 - **Plan your work:** Create, edit, complete, and schedule tasks with optional due dates.
