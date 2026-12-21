@@ -28,6 +28,7 @@ from api.database import (
     CalendarEvent,
     FocusSession,
     Summary,
+    Task,
     Todo,
     check_database,
     database_session,
@@ -1566,19 +1567,183 @@ def delete_todo(todo_id: int):
         return _json_error("Failed to delete todo", 500, {"reason": str(exc)})
 
 
-# Tasks aliases for API compatibility if clients use /api/tasks instead of /api/todos.
+TASK_STATUSES = {"pending", "in_progress", "completed"}
+TASK_PRIORITIES = {"low", "medium", "high"}
+CALENDAR_EVENT_STATUSES = {"scheduled", "completed", "cancelled"}
+
+
+def _serialize_task(row: Task) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "title": row.title,
+        "status": row.status,
+        "priority": row.priority,
+        "due_date": row.due_date,
+        "estimated_minutes": row.estimated_minutes,
+        "created_at": row.created_at,
+    }
+
+
+def _validate_due_date(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    candidate = str(value).strip()
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("due_date must be in YYYY-MM-DD format") from exc
+    return candidate
+
+
+def _parse_event_time(value: Any, field: str) -> datetime:
+    candidate = str(value or "").strip()
+    if not candidate:
+        raise ValueError(f"{field} is required")
+    try:
+        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{field} must be a valid ISO-8601 datetime") from exc
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _serialize_task_event(row: CalendarEvent) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "title": row.title,
+        "start_time": row.start_time or row.start_at,
+        "end_time": row.end_time or row.end_at,
+        "linked_task_id": row.linked_task_id,
+        "status": row.status,
+        "created_at": row.created_at,
+    }
+
+
+@app.route("/tasks", methods=["GET", "POST"])
 @app.route("/api/tasks", methods=["GET", "POST"])
-def tasks_alias_collection():
+def tasks_collection():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
     if request.method == "GET":
-        return list_todos()
-    return create_todo()
+        try:
+            with database_session() as db:
+                rows = db.scalars(
+                    select(Task)
+                    .where(Task.user_id == user_id)
+                    .order_by(Task.status, Task.id.desc())
+                ).all()
+            return jsonify({"tasks": [_serialize_task(row) for row in rows]})
+        except Exception as exc:
+            return _json_error("Failed to fetch tasks", 500, {"reason": str(exc)})
+
+    payload = _read_json()
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        return _json_error("Title is required", 400)
+    status_value = str(payload.get("status") or "pending").strip()
+    priority = str(payload.get("priority") or "medium").strip()
+    if status_value not in TASK_STATUSES:
+        return _json_error("status must be pending, in_progress, or completed", 400)
+    if priority not in TASK_PRIORITIES:
+        return _json_error("priority must be low, medium, or high", 400)
+    try:
+        due_date = _validate_due_date(payload.get("due_date"))
+        estimated_minutes = payload.get("estimated_minutes")
+        if estimated_minutes is not None:
+            estimated_minutes = int(estimated_minutes)
+            if estimated_minutes <= 0:
+                raise ValueError("estimated_minutes must be a positive integer")
+    except (TypeError, ValueError) as exc:
+        return _json_error(str(exc), 400)
+
+    try:
+        with database_session() as db:
+            row = Task(
+                user_id=user_id,
+                title=title,
+                status=status_value,
+                priority=priority,
+                due_date=due_date,
+                estimated_minutes=estimated_minutes,
+                created_at=_utc_now_iso(),
+            )
+            db.add(row)
+            db.flush()
+            serialized = _serialize_task(row)
+        return jsonify({"task": serialized}), 201
+    except Exception as exc:
+        return _json_error("Failed to create task", 500, {"reason": str(exc)})
 
 
-@app.route("/api/tasks/<int:todo_id>", methods=["PATCH", "DELETE"])
-def tasks_alias_item(todo_id: int):
-    if request.method == "PATCH":
-        return update_todo(todo_id)
-    return delete_todo(todo_id)
+@app.route("/tasks/<int:task_id>", methods=["PATCH", "DELETE"])
+@app.route("/api/tasks/<int:task_id>", methods=["PATCH", "DELETE"])
+def task_item(task_id: int):
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    if request.method == "DELETE":
+        try:
+            with database_session() as db:
+                row = db.scalar(
+                    select(Task.id).where(Task.id == task_id, Task.user_id == user_id)
+                )
+                if row is None:
+                    return _json_error("Task not found", 404)
+                db.query(Task).filter(Task.id == task_id, Task.user_id == user_id).delete()
+            return jsonify({"ok": True})
+        except Exception as exc:
+            return _json_error("Failed to delete task", 500, {"reason": str(exc)})
+
+    payload = _read_json()
+    allowed_fields = {"title", "status", "priority", "due_date", "estimated_minutes"}
+    if not allowed_fields.intersection(payload):
+        return _json_error("Nothing to update", 400)
+    updates: Dict[str, Any] = {}
+    try:
+        if "title" in payload:
+            title = str(payload.get("title") or "").strip()
+            if not title:
+                return _json_error("Title cannot be empty", 400)
+            updates["title"] = title
+        if "status" in payload:
+            value = str(payload.get("status") or "").strip()
+            if value not in TASK_STATUSES:
+                return _json_error("Invalid task status", 400)
+            updates["status"] = value
+        if "priority" in payload:
+            value = str(payload.get("priority") or "").strip()
+            if value not in TASK_PRIORITIES:
+                return _json_error("Invalid task priority", 400)
+            updates["priority"] = value
+        if "due_date" in payload:
+            updates["due_date"] = _validate_due_date(payload.get("due_date"))
+        if "estimated_minutes" in payload:
+            value = payload.get("estimated_minutes")
+            if value is None or value == "":
+                updates["estimated_minutes"] = None
+            else:
+                updates["estimated_minutes"] = int(value)
+                if updates["estimated_minutes"] <= 0:
+                    return _json_error("estimated_minutes must be a positive integer", 400)
+    except (TypeError, ValueError) as exc:
+        return _json_error(str(exc), 400)
+
+    try:
+        with database_session() as db:
+            row = db.scalar(
+                select(Task).where(Task.id == task_id, Task.user_id == user_id)
+            )
+            if row is None:
+                return _json_error("Task not found", 404)
+            for field, value in updates.items():
+                setattr(row, field, value)
+            db.flush()
+            serialized = _serialize_task(row)
+        return jsonify({"task": serialized})
+    except Exception as exc:
+        return _json_error("Failed to update task", 500, {"reason": str(exc)})
 
 
 def _save_summary_record(user_id: str, source_text: str, summary_text: str, provider: str) -> None:
@@ -1604,8 +1769,12 @@ def _serialize_calendar_event(row: CalendarEvent) -> Dict[str, Any]:
         "id": row.id,
         "userId": row.user_id,
         "title": row.title,
-        "startAt": row.start_at,
-        "endAt": row.end_at,
+        "startAt": row.start_time or row.start_at,
+        "endAt": row.end_time or row.end_at,
+        "start_time": row.start_time or row.start_at,
+        "end_time": row.end_time or row.end_at,
+        "linked_task_id": row.linked_task_id,
+        "status": row.status,
         "createdAt": row.created_at,
     }
 
@@ -1665,6 +1834,9 @@ def create_calendar_event():
                 title=title,
                 start_at=start_at,
                 end_at=end_at or None,
+                start_time=start_at,
+                end_time=end_at or None,
+                status="scheduled",
                 created_at=_utc_now_iso(),
             )
             db.add(event_row)
@@ -1698,6 +1870,172 @@ def delete_calendar_event(event_id: int):
         return jsonify({"ok": True})
     except Exception as exc:
         return _json_error("Failed to delete calendar event", 500, {"reason": str(exc)})
+
+
+@app.route("/calendar/events", methods=["GET", "POST"])
+@app.route("/api/calendar/events", methods=["GET", "POST"])
+def scheduled_events_collection():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    if request.method == "GET":
+        try:
+            with database_session() as db:
+                rows = db.scalars(
+                    select(CalendarEvent)
+                    .where(CalendarEvent.user_id == user_id)
+                    .order_by(CalendarEvent.start_time, CalendarEvent.id.desc())
+                ).all()
+            return jsonify({"events": [_serialize_task_event(row) for row in rows]})
+        except Exception as exc:
+            return _json_error("Failed to fetch calendar events", 500, {"reason": str(exc)})
+
+    payload = _read_json()
+    title = str(payload.get("title") or "").strip()
+    try:
+        start = _parse_event_time(payload.get("start_time"), "start_time")
+        end = _parse_event_time(payload.get("end_time"), "end_time")
+        if end <= start:
+            raise ValueError("end_time must be after start_time")
+    except ValueError as exc:
+        return _json_error(str(exc), 400)
+    if not title:
+        return _json_error("Title is required", 400)
+
+    status_value = str(payload.get("status") or "scheduled").strip()
+    if status_value not in CALENDAR_EVENT_STATUSES:
+        return _json_error("Invalid calendar event status", 400)
+    linked_task_id = payload.get("linked_task_id")
+    if linked_task_id is not None:
+        try:
+            linked_task_id = int(linked_task_id)
+        except (TypeError, ValueError):
+            return _json_error("linked_task_id must be an integer", 400)
+
+    try:
+        with database_session() as db:
+            if linked_task_id is not None:
+                task = db.scalar(
+                    select(Task.id).where(Task.id == linked_task_id, Task.user_id == user_id)
+                )
+                if task is None:
+                    return _json_error("Linked task not found", 404)
+            start_value = str(payload["start_time"]).strip()
+            end_value = str(payload["end_time"]).strip()
+            row = CalendarEvent(
+                user_id=user_id,
+                title=title,
+                start_at=start_value,
+                end_at=end_value,
+                start_time=start_value,
+                end_time=end_value,
+                linked_task_id=linked_task_id,
+                status=status_value,
+                created_at=_utc_now_iso(),
+            )
+            db.add(row)
+            db.flush()
+            serialized = _serialize_task_event(row)
+        return jsonify({"event": serialized}), 201
+    except Exception as exc:
+        return _json_error("Failed to create calendar event", 500, {"reason": str(exc)})
+
+
+@app.route("/calendar/events/<int:event_id>", methods=["PATCH", "DELETE"])
+@app.route("/api/calendar/events/<int:event_id>", methods=["PATCH", "DELETE"])
+def scheduled_event_item(event_id: int):
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    if request.method == "DELETE":
+        try:
+            with database_session() as db:
+                existing = db.scalar(
+                    select(CalendarEvent.id).where(
+                        CalendarEvent.id == event_id,
+                        CalendarEvent.user_id == user_id,
+                    )
+                )
+                if existing is None:
+                    return _json_error("Calendar event not found", 404)
+                db.query(CalendarEvent).filter(
+                    CalendarEvent.id == event_id,
+                    CalendarEvent.user_id == user_id,
+                ).delete()
+            return jsonify({"ok": True})
+        except Exception as exc:
+            return _json_error("Failed to delete calendar event", 500, {"reason": str(exc)})
+
+    payload = _read_json()
+    allowed_fields = {"title", "start_time", "end_time", "linked_task_id", "status"}
+    if not allowed_fields.intersection(payload):
+        return _json_error("Nothing to update", 400)
+    updates: Dict[str, Any] = {}
+    if "title" in payload:
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            return _json_error("Title cannot be empty", 400)
+        updates["title"] = title
+    for field in ("start_time", "end_time"):
+        if field in payload:
+            updates[field] = str(payload.get(field) or "").strip()
+    if "status" in payload:
+        value = str(payload.get("status") or "").strip()
+        if value not in CALENDAR_EVENT_STATUSES:
+            return _json_error("Invalid calendar event status", 400)
+        updates["status"] = value
+    if "linked_task_id" in payload:
+        value = payload.get("linked_task_id")
+        if value in (None, ""):
+            updates["linked_task_id"] = None
+        else:
+            try:
+                updates["linked_task_id"] = int(value)
+            except (TypeError, ValueError):
+                return _json_error("linked_task_id must be an integer", 400)
+
+    try:
+        with database_session() as db:
+            row = db.scalar(
+                select(CalendarEvent).where(
+                    CalendarEvent.id == event_id,
+                    CalendarEvent.user_id == user_id,
+                )
+            )
+            if row is None:
+                return _json_error("Calendar event not found", 404)
+            linked_task_id = updates.get("linked_task_id")
+            if linked_task_id is not None:
+                task = db.scalar(
+                    select(Task.id).where(
+                        Task.id == linked_task_id,
+                        Task.user_id == user_id,
+                    )
+                )
+                if task is None:
+                    return _json_error("Linked task not found", 404)
+            next_start = updates.get("start_time", row.start_time or row.start_at)
+            next_end = updates.get("end_time", row.end_time or row.end_at)
+            try:
+                start = _parse_event_time(next_start, "start_time")
+                end = _parse_event_time(next_end, "end_time")
+                if end <= start:
+                    return _json_error("end_time must be after start_time", 400)
+            except ValueError as exc:
+                return _json_error(str(exc), 400)
+            for field, value in updates.items():
+                setattr(row, field, value)
+            if "start_time" in updates:
+                row.start_at = row.start_time
+            if "end_time" in updates:
+                row.end_at = row.end_time or None
+            db.flush()
+            serialized = _serialize_task_event(row)
+        return jsonify({"event": serialized})
+    except Exception as exc:
+        return _json_error("Failed to update calendar event", 500, {"reason": str(exc)})
 
 
 @app.route("/api/summaries", methods=["GET"])

@@ -40,6 +40,7 @@ from api.database import (
     FocusSession,
     FocusSessionEvent,
     FocusTelemetry,
+    Task,
     check_database,
     database_session,
     get_focus_calibration,
@@ -88,6 +89,10 @@ class MsalExchangePayload(BaseModel):
 
 class FramePayload(BaseModel):
     image: str = Field(min_length=1, max_length=3_000_000)
+
+
+class FocusRunStartPayload(BaseModel):
+    task_id: Optional[int] = Field(default=None, gt=0)
 
 
 class TelemetryPayload(BaseModel):
@@ -218,6 +223,7 @@ def _owned_run(db, run_id: str, user_id: str) -> FocusRun:
 def _session_response(run: FocusRun, runtime: Optional[dict] = None) -> dict:
     return {
         "session_id": run.id,
+        "task_id": run.task_id,
         "state": run.state,
         "started_at": run.started_at,
         "ended_at": run.ended_at,
@@ -466,7 +472,19 @@ def create_calibration(
 
 @app.post("/api/sessions/start", status_code=201)
 @app.post("/sessions/start", status_code=201, include_in_schema=False)
-def start_focus_run(current_user: AuthenticatedUser = Depends(get_current_user)):
+def start_focus_run(
+    payload: Optional[FocusRunStartPayload] = None,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    task_id = payload.task_id if payload else None
+    if task_id is not None:
+        with database_session() as db:
+            task = db.scalar(
+                select(Task).where(Task.id == task_id, Task.user_id == current_user.user_id)
+            )
+            if task is None:
+                raise HTTPException(status_code=404, detail="Task not found")
+
     run_id = str(uuid.uuid4())
     secret = secrets.token_urlsafe(32)
     started_at = _utc_now_iso()
@@ -485,6 +503,7 @@ def start_focus_run(current_user: AuthenticatedUser = Depends(get_current_user))
     run = FocusRun(
         id=run_id,
         user_id=current_user.user_id,
+        task_id=task_id,
         state="CALIBRATING",
         started_at=started_at,
         hmac_secret=secret,
@@ -882,6 +901,7 @@ def complete_focus_run(
             focus_ms = min(session_ms, round(session_ms * focus_rate / 100.0))
             saved_session = FocusSession(
                 user_id=current_user.user_id,
+                task_id=run.task_id,
                 client_session_id=run_id,
                 started_at=run.started_at,
                 ended_at=ended_at,

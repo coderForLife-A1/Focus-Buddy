@@ -69,7 +69,7 @@ class SessionProducer {
     }
 }
 
-export default function FocusSessionMonitor() {
+export default function FocusSessionMonitor({ taskId = null, autoStartTask = false }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
@@ -77,6 +77,7 @@ export default function FocusSessionMonitor() {
   const producerRef = useRef(null);
   const samplesRef = useRef([]);
   const sequenceRef = useRef(0);
+  const autoStartedTaskRef = useRef(null);
   const batchStartedAtRef = useRef(null);
   const lastFrameSampleAtRef = useRef(null);
   const heartbeatIntervalRef = useRef(5000);
@@ -239,7 +240,7 @@ export default function FocusSessionMonitor() {
       }
       const { response, payload } = await apiFetch("/api/sessions/start", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify(taskId ? { task_id: taskId } : {}),
       });
       if (!response.ok) throw new Error(payload?.detail || "Unable to start a focus session.");
 
@@ -262,6 +263,13 @@ export default function FocusSessionMonitor() {
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (autoStartTask && taskId && autoStartedTaskRef.current !== taskId) {
+      autoStartedTaskRef.current = taskId;
+      void startSession();
+    }
+  }, [autoStartTask, taskId]);
 
   const completeSession = async () => {
     if (!runRef.current) return;
@@ -340,7 +348,7 @@ export default function FocusSessionMonitor() {
       <div className="mt-4 flex flex-wrap gap-2">
         {!isLive && (
           <button type="button" disabled={busy} onClick={startSession} className={buttonClass}>
-            Start Focus Session
+            {taskId ? "Start Focus on This Task" : "Start Focus Session"}
           </button>
         )}
         {isLive ? (

@@ -78,6 +78,7 @@ class FocusSession(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    task_id: Mapped[Optional[int]] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True)
     client_session_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     started_at: Mapped[str] = mapped_column(String, nullable=False)
     ended_at: Mapped[str] = mapped_column(String, nullable=False)
@@ -97,6 +98,7 @@ class FocusRun(Base):
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    task_id: Mapped[Optional[int]] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True)
     state: Mapped[str] = mapped_column(String, nullable=False)
     tamper_reason: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     started_at: Mapped[str] = mapped_column(String, nullable=False)
@@ -197,15 +199,44 @@ class Todo(Base):
     updated_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
+class Task(Base):
+    __tablename__ = "tasks"
+    __table_args__ = (
+        Index("ix_tasks_user_status_id", "user_id", "status", "id"),
+        Index("ix_tasks_user_due_date", "user_id", "due_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String, nullable=False, default="pending", server_default="pending"
+    )
+    priority: Mapped[str] = mapped_column(
+        String, nullable=False, default="medium", server_default="medium"
+    )
+    due_date: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    estimated_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
 class CalendarEvent(Base):
     __tablename__ = "calendar_events"
-    __table_args__ = (Index("ix_calendar_events_user_start", "user_id", "start_at"),)
+    __table_args__ = (Index("ix_calendar_events_user_start_time", "user_id", "start_time"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     start_at: Mapped[str] = mapped_column(String, nullable=False)
     end_at: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    start_time: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    end_time: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    linked_task_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(
+        String, nullable=False, default="scheduled", server_default="scheduled"
+    )
     created_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
@@ -339,6 +370,7 @@ def initialize_database(database_engine: Engine = engine) -> None:
         if engine_key in _initialized_engines:
             return
 
+        tasks_table_existed = "tasks" in inspect(database_engine).get_table_names()
         Base.metadata.create_all(database_engine)
         with database_engine.begin() as connection:
             _migrate_users_table(connection)
@@ -347,7 +379,12 @@ def initialize_database(database_engine: Engine = engine) -> None:
             )
             _migrate_user_scoped_table(connection, "focus_sessions")
             _migrate_user_scoped_table(connection, "todos")
+            _migrate_tasks_table(connection)
+            _migrate_calendar_event_columns(connection)
             _migrate_focus_run_tables(connection)
+            _migrate_task_link_columns(connection)
+            if not tasks_table_existed:
+                _migrate_todos_to_tasks(connection)
 
         for table in Base.metadata.tables.values():
             for index in table.indexes:
@@ -385,6 +422,88 @@ def _migrate_focus_run_tables(connection) -> None:
                 connection.exec_driver_sql(
                     f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
                 )
+
+
+def _migrate_tasks_table(connection) -> None:
+    inspector = inspect(connection)
+    if "tasks" not in inspector.get_table_names():
+        return
+
+    existing = {column["name"] for column in inspector.get_columns("tasks")}
+    migrations = {
+        "status": "TEXT NOT NULL DEFAULT 'pending'",
+        "priority": "TEXT NOT NULL DEFAULT 'medium'",
+        "due_date": "TEXT",
+        "estimated_minutes": "INTEGER",
+        "created_at": "TEXT NOT NULL DEFAULT ''",
+    }
+    for column_name, definition in migrations.items():
+        if column_name not in existing:
+            connection.exec_driver_sql(
+                f"ALTER TABLE tasks ADD COLUMN {column_name} {definition}"
+            )
+    connection.exec_driver_sql(
+        "UPDATE tasks SET created_at = CURRENT_TIMESTAMP WHERE created_at = ''"
+    )
+
+
+def _migrate_todos_to_tasks(connection) -> None:
+    if "todos" not in inspect(connection).get_table_names():
+        return
+    columns = {column["name"] for column in inspect(connection).get_columns("todos")}
+    if not {"id", "user_id", "title"}.issubset(columns):
+        return
+    status_expression = (
+        "CASE WHEN is_done THEN 'completed' ELSE 'pending' END"
+        if "is_done" in columns
+        else "'pending'"
+    )
+    due_date_expression = "due_date" if "due_date" in columns else "NULL"
+    created_at_expression = "created_at" if "created_at" in columns else "CURRENT_TIMESTAMP"
+    connection.exec_driver_sql(
+        f"""INSERT OR IGNORE INTO tasks
+            (id, user_id, title, status, priority, due_date, estimated_minutes, created_at)
+        SELECT id, user_id, title, {status_expression},
+            'medium', {due_date_expression}, NULL, {created_at_expression}
+        FROM todos"""
+    )
+
+
+def _migrate_calendar_event_columns(connection) -> None:
+    inspector = inspect(connection)
+    if "calendar_events" not in inspector.get_table_names():
+        return
+
+    existing = {column["name"] for column in inspector.get_columns("calendar_events")}
+    migrations = {
+        "start_time": "TEXT",
+        "end_time": "TEXT",
+        "linked_task_id": "INTEGER REFERENCES tasks(id) ON DELETE SET NULL",
+        "status": "TEXT NOT NULL DEFAULT 'scheduled'",
+    }
+    for column_name, definition in migrations.items():
+        if column_name not in existing:
+            connection.exec_driver_sql(
+                f"ALTER TABLE calendar_events ADD COLUMN {column_name} {definition}"
+            )
+    connection.exec_driver_sql(
+        "UPDATE calendar_events SET start_time = start_at WHERE start_time IS NULL"
+    )
+    connection.exec_driver_sql(
+        "UPDATE calendar_events SET end_time = end_at WHERE end_time IS NULL"
+    )
+
+
+def _migrate_task_link_columns(connection) -> None:
+    inspector = inspect(connection)
+    for table_name in ("focus_runs", "focus_sessions"):
+        if table_name not in inspector.get_table_names():
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table_name)}
+        if "task_id" not in existing:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table_name} ADD COLUMN task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL"
+            )
 
 
 @contextmanager
@@ -566,6 +685,7 @@ def check_database() -> None:
             "focus_telemetry",
             "focus_session_events",
             "todos",
+            "tasks",
             "calendar_events",
             "summaries",
         }

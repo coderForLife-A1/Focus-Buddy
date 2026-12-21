@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
+import { useLocation } from "react-router-dom";
 import { apiFetch } from "../lib/api";
 import CommandBar from "./CommandBar";
 import FocusSessionMonitor from "./FocusSessionMonitor";
@@ -85,6 +86,7 @@ function stripWakeWord(transcript) {
 
 export default function Dashboard() {
   useDocumentTitleScramble("Focus Buddy | Cipher Dashboard");
+  const location = useLocation();
 
   const [tasks, setTasks] = useState([]);
   const [feed, setFeed] = useState([
@@ -638,7 +640,10 @@ export default function Dashboard() {
         </motion.section>
       </motion.div>
 
-      <FocusSessionMonitor />
+      <FocusSessionMonitor
+        taskId={location.state?.focusTaskId ?? null}
+        autoStartTask={Boolean(location.state?.focusTaskId)}
+      />
 
       <CommandBar
         command={command}
