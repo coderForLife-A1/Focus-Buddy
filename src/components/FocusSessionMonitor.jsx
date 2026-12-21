@@ -69,7 +69,7 @@ class SessionProducer {
     }
 }
 
-export default function FocusSessionMonitor() {
+export default function FocusSessionMonitor({ taskId = null, autoStartTask = false }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
@@ -77,12 +77,15 @@ export default function FocusSessionMonitor() {
   const producerRef = useRef(null);
   const samplesRef = useRef([]);
   const sequenceRef = useRef(0);
+  const autoStartedTaskRef = useRef(null);
   const batchStartedAtRef = useRef(null);
   const lastFrameSampleAtRef = useRef(null);
   const heartbeatIntervalRef = useRef(5000);
   const [status, setStatus] = useState(EMPTY_STATUS);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [completionSummary, setCompletionSummary] = useState(null);
+  const [showCompletionModal, setShowCompletionModal] = useState(false);
 
   const stopCamera = useCallback(() => {
     producerRef.current?.stop();
@@ -233,13 +236,15 @@ export default function FocusSessionMonitor() {
   const startSession = async () => {
     setBusy(true);
     setError("");
+    setCompletionSummary(null);
+    setShowCompletionModal(false);
     try {
       if (!navigator.mediaDevices?.getUserMedia || !crypto.subtle) {
         throw new Error("Camera access and Web Crypto are required for focus monitoring.");
       }
       const { response, payload } = await apiFetch("/api/sessions/start", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify(taskId ? { task_id: taskId } : {}),
       });
       if (!response.ok) throw new Error(payload?.detail || "Unable to start a focus session.");
 
@@ -263,6 +268,13 @@ export default function FocusSessionMonitor() {
     }
   };
 
+  useEffect(() => {
+    if (autoStartTask && taskId && autoStartedTaskRef.current !== taskId) {
+      autoStartedTaskRef.current = taskId;
+      void startSession();
+    }
+  }, [autoStartTask, taskId]);
+
   const completeSession = async () => {
     if (!runRef.current) return;
     setBusy(true);
@@ -271,13 +283,38 @@ export default function FocusSessionMonitor() {
     try {
       await pendingFrame;
       await flushTelemetry();
+      const sessionId = runRef.current.session_id;
       const { response, payload } = await apiFetch(
-        `/api/sessions/${runRef.current.session_id}/complete`,
+        `/api/sessions/${sessionId}/complete`,
         { method: "POST" }
       );
       if (!response.ok) throw new Error(payload?.detail || "Unable to complete focus session.");
       setStatus(payload);
       runRef.current = null;
+      let generatedSummary = payload.summary || null;
+      if (!generatedSummary) {
+        try {
+          const summaryResult = await apiFetch(
+            `/api/sessions/${sessionId}/summary`,
+            { method: "GET" }
+          );
+          if (summaryResult.response.ok) {
+            generatedSummary = summaryResult.payload;
+          } else {
+            throw new Error(
+              summaryResult.payload?.detail ||
+                "Session completed, but its summary could not be loaded."
+            );
+          }
+        } catch (summaryError) {
+          setError(
+            summaryError.message ||
+              "Session completed, but its summary could not be loaded."
+          );
+        }
+      }
+      setCompletionSummary(generatedSummary);
+      setShowCompletionModal(true);
     } catch (completeError) {
       setError(completeError.message || "Unable to complete focus session.");
     } finally {
@@ -340,7 +377,7 @@ export default function FocusSessionMonitor() {
       <div className="mt-4 flex flex-wrap gap-2">
         {!isLive && (
           <button type="button" disabled={busy} onClick={startSession} className={buttonClass}>
-            Start Focus Session
+            {taskId ? "Start Focus on This Task" : "Start Focus Session"}
           </button>
         )}
         {isLive ? (
@@ -349,6 +386,62 @@ export default function FocusSessionMonitor() {
           </button>
         ) : null}
       </div>
+        {showCompletionModal ? (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+            role="presentation"
+          >
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="session-summary-title"
+              className="max-h-[85vh] w-full max-w-xl overflow-y-auto rounded-3xl border border-white/15 bg-[#111115] p-6 text-zinc-100 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <p className="text-xs uppercase tracking-[0.2em] text-cyan-300/80">Session complete</p>
+                  <h2 id="session-summary-title" className="mt-1 text-xl font-semibold text-cyan-100">
+                    Your focus summary
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCompletionModal(false)}
+                  className="rounded-lg border border-white/20 px-3 py-1 text-sm text-zinc-300 hover:bg-white/10"
+                  aria-label="Close session summary"
+                >
+                  Close
+                </button>
+              </div>
+              {completionSummary ? (
+                <>
+                  <div className="mt-4 flex items-center gap-3">
+                    <span className="text-sm text-zinc-400">Focus grade</span>
+                    <span className="rounded-full border border-cyan-300/40 bg-cyan-300/10 px-3 py-1 text-lg font-semibold text-cyan-100">
+                      {completionSummary.focus_grade}
+                    </span>
+                    <span className="text-sm text-zinc-300">
+                      {Number(completionSummary.focus_score || 0).toFixed(1)}%
+                    </span>
+                  </div>
+                  <p className="mt-4 whitespace-pre-line text-sm leading-6 text-zinc-300">
+                    {completionSummary.summary_text}
+                  </p>
+                  <h3 className="mt-5 text-sm font-semibold text-cyan-100">Next-session actions</h3>
+                  <ul className="mt-2 list-inside list-disc space-y-2 text-sm text-zinc-300">
+                    {(completionSummary.action_items || []).map((item, index) => (
+                      <li key={`${index}-${item}`}>{item}</li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <p className="mt-4 text-sm text-zinc-400">
+                  The session ended, but the summary is not available right now.
+                </p>
+              )}
+            </section>
+          </div>
+        ) : null}
     </section>
   );
 }

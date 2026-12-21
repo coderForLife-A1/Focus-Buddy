@@ -7,7 +7,7 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 - **Focus with Cipher:** Use a built-in focus timer, enter commands, or enable supported browser speech recognition and say “Hey Cipher.”
 - **Plan your work:** Create, edit, complete, and schedule tasks with optional due dates.
 - **Review your progress:** Browse focus-session history and view task and focus-time trends in the Velocity dashboard.
-- **Keep a calendar:** See task activity alongside Indian public holidays.
+- **Keep a calendar:** Schedule persistent focus blocks, link them to tasks, and see them alongside Indian public holidays.
 - **Summarize documents:** Paste text or upload a PDF or text file, adjust summary length, then copy or download the result as a PDF.
 - **Manage your account:** Register and sign in with local credentials; Microsoft sign-in can be enabled by configuring MSAL.
 
@@ -98,14 +98,17 @@ The local FastAPI server and Vercel Flask entry point expose the following route
 | Authentication | `GET /api/auth/config`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
 | Microsoft sign-in | `GET /api/auth/msal/login`, `GET /api/auth/msal/callback`, `POST /api/auth/msal/exchange` |
 | Calibration | `GET /api/calibration`, `POST /api/calibration` |
-| Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/complete` |
+| Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions` (optional `from`/`to` dates in `YYYY-MM-DD`), `GET /api/sessions/{id}`, `POST /api/sessions/{id}/complete`, `GET /api/sessions/{id}/summary` |
 | Cipher and AI | `GET /api/ai-config`, `POST /api/ai-summarize`, `POST /api/cipher`, `POST /api/cipher/intent` |
-| Focus and insights | `GET`, `POST`, and `DELETE /api/focus-sessions`; `GET /api/velocity` |
-| Tasks | `GET` and `POST /api/todos`; `PATCH` and `DELETE /api/todos/{id}` |
-| Task aliases | `GET` and `POST /api/tasks`; `PATCH` and `DELETE /api/tasks/{id}` |
+| Focus and insights | `GET`, `POST`, and `DELETE /api/focus-sessions`; `GET /api/analytics/overview`; `GET /api/velocity` |
+| Tasks | Authenticated `GET`, `POST /tasks`; `PATCH`, `DELETE /tasks/{id}` (also available under `/api`) |
+| Calendar focus blocks | Authenticated `GET`, `POST /calendar/events`; `PATCH`, `DELETE /calendar/events/{id}` (also available under `/api`) |
 
-Authenticated API requests use bearer tokens. Task and focus-session data is scoped to the signed-in account.
+Authenticated API requests use bearer tokens. Tasks, calendar events, and focus sessions are scoped to the signed-in account. Focus sessions started from a task retain that task's ID.
+The analytics overview aggregates per-user focus minutes, average focus score, active-day streak, tamper incidents, task completion rate, and the last seven days of focus time. Dashboard and History consume these authenticated aggregates and session records; users with no activity receive zero-valued metrics and an empty chart.
 The focus monitor starts a per-user calibration when no saved baseline exists, then accepts signed HMAC-SHA256 metric batches with strictly increasing sequence numbers. The session producer receives its per-session `hmac_secret` once from the authenticated start response; each five-second batch signs `session_id`, `seq`, millisecond `timestamp`, focused/distracted/drowsy/absent seconds, `avg_ear`, and `tamper_flags`. Signatures use UTF-8 fields separated by `|`, with durations formatted to three decimal places, `avg_ear` to five decimal places, and `tamper_flags` serialized as compact JSON. The backend persists the secret and aggregates in SQLite, rejects invalid signatures/replays with `403`, and marks sustained frozen frames or telemetry gaps over eight seconds as tampering. Tampered sessions cannot receive further focus credit and remain tampered when finalized.
+
+Completed focus sessions receive a persisted, user-scoped summary with a focus grade, signal breakdown, integrity status, and next-session actions. Summary generation uses the local deterministic engine; it may optionally ask an Ollama runtime at `127.0.0.1:11434` to rephrase the narrative. It does not send session data to cloud AI providers.
 
 ## Tests and Build
 

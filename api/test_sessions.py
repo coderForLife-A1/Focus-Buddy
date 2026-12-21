@@ -17,9 +17,16 @@ from sqlalchemy.orm import sessionmaker
 
 import api.database as db_module
 import api.main as main_module
-from api.database import FocusRun, FocusSession, FocusSessionEvent, FocusTelemetry
+from api.database import (
+    FocusRun,
+    FocusSession,
+    FocusSessionEvent,
+    FocusTelemetry,
+    SessionSummary,
+)
 from api.focus_monitor import FocusState, FrameResult
 from api.main import app, telemetry_signing_bytes
+from api.summarizer import SummarizerService
 
 
 class FakeFocusMonitor:
@@ -70,6 +77,7 @@ class FocusSessionApiTests(unittest.TestCase):
             patch.object(db_module, "SessionFactory", self.session_factory),
             patch.dict(os.environ, {"JWT_SECRET_KEY": "test-only-session-secret-987654321"}),
             patch.object(main_module, "FocusMonitor", FakeFocusMonitor),
+            patch.object(SummarizerService, "_ollama_narrative", return_value=None),
         ]
         for patcher in self.patches:
             patcher.start()
@@ -382,6 +390,72 @@ class FocusSessionApiTests(unittest.TestCase):
 
     def test_session_routes_require_authentication(self):
         self.assertEqual(self.client.post("/api/sessions/start", json={}).status_code, 401)
+        self.assertEqual(
+            self.client.get("/api/sessions/session-id/summary").status_code,
+            401,
+        )
+
+    def test_completion_persists_summary_and_retrieval_is_user_scoped(self):
+        run = self.start_run()
+        with self.session_factory() as db:
+            saved_run = db.get(FocusRun, run["session_id"])
+            saved_run.state = "TAMPERED"
+            saved_run.tamper_reason = "frozen_or_covered_camera"
+            saved_run.focus_score = 65.0
+            saved_run.focused_seconds = 65
+            saved_run.distracted_seconds = 20
+            saved_run.drowsy_seconds = 10
+            saved_run.absent_seconds = 5
+            db.commit()
+
+        completed = self.client.post(
+            f"/api/sessions/{run['session_id']}/complete",
+            headers=self.headers,
+        )
+        self.assertEqual(completed.status_code, 200, completed.text)
+        summary = completed.json()["summary"]
+        self.assertEqual(summary["focus_grade"], "D")
+        self.assertEqual(summary["focus_score"], 65.0)
+        self.assertEqual(summary["engine_used"], "rule_based_local")
+        self.assertIn("Distraction: 20.0s", summary["summary_text"])
+        self.assertIn("Drowsiness: 10.0s", summary["summary_text"])
+        self.assertIn("Absence: 5.0s", summary["summary_text"])
+        self.assertIn("frozen or covered camera", summary["summary_text"])
+        self.assertGreaterEqual(len(summary["action_items"]), 2)
+        self.assertLessEqual(len(summary["action_items"]), 3)
+
+        retrieved = self.client.get(
+            f"/sessions/{run['session_id']}/summary",
+            headers=self.headers,
+        )
+        self.assertEqual(retrieved.status_code, 200, retrieved.text)
+        self.assertEqual(retrieved.json()["id"], summary["id"])
+
+        repeated_completion = self.client.post(
+            f"/api/sessions/{run['session_id']}/complete",
+            headers=self.headers,
+        )
+        self.assertEqual(repeated_completion.status_code, 200, repeated_completion.text)
+        self.assertEqual(repeated_completion.json()["summary"]["id"], summary["id"])
+
+        second_user = self.client.post(
+            "/api/auth/register",
+            json={"email": "other-summary@example.com", "password": "SessionPassword1!"},
+        )
+        self.assertEqual(second_user.status_code, 201, second_user.text)
+        other_headers = {
+            "Authorization": f"Bearer {second_user.json()['access_token']}"
+        }
+        cross_user = self.client.get(
+            f"/api/sessions/{run['session_id']}/summary",
+            headers=other_headers,
+        )
+        self.assertEqual(cross_user.status_code, 404)
+
+        with self.session_factory() as db:
+            rows = db.query(SessionSummary).filter_by(session_id=run["session_id"]).all()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].user_id, self.user_id)
 
 
 if __name__ == "__main__":

@@ -51,10 +51,16 @@ export default function CalendarPage() {
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
   const [selectedDateKey, setSelectedDateKey] = useState(() => toDateKey(new Date()));
-  const [todos, setTodos] = useState([]);
+  const [tasks, setTasks] = useState([]);
+  const [events, setEvents] = useState([]);
   const [holidays, setHolidays] = useState([]);
   const [status, setStatus] = useState("Loading calendar data...");
   const [holidayCache, setHolidayCache] = useState({});
+  const [eventTitle, setEventTitle] = useState("");
+  const [eventStart, setEventStart] = useState(`${toDateKey(new Date())}T10:00`);
+  const [eventEnd, setEventEnd] = useState(`${toDateKey(new Date())}T10:25`);
+  const [linkedTaskId, setLinkedTaskId] = useState("");
+  const [isSavingEvent, setIsSavingEvent] = useState(false);
 
   const monthLabel = useMemo(
     () => new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(monthDate),
@@ -69,11 +75,19 @@ export default function CalendarPage() {
   const eventsMap = useMemo(() => {
     const map = new Map();
 
-    for (const todo of todos) {
-      const dateKey = parseIsoToDateKey(todo.createdAt || todo.updatedAt);
+    for (const task of tasks) {
+      const dateKey = task.due_date || parseIsoToDateKey(task.created_at);
       if (!dateKey) continue;
       const list = map.get(dateKey) || [];
-      list.push({ type: todo.isDone ? "done" : "todo", text: todo.title });
+      list.push({ type: task.status === "completed" ? "done" : "todo", text: task.title });
+      map.set(dateKey, list);
+    }
+
+    for (const event of events) {
+      const dateKey = parseIsoToDateKey(event.start_time);
+      if (!dateKey) continue;
+      const list = map.get(dateKey) || [];
+      list.push({ type: "event", text: event.title });
       map.set(dateKey, list);
     }
 
@@ -86,7 +100,12 @@ export default function CalendarPage() {
     }
 
     return map;
-  }, [todos, holidays]);
+  }, [events, holidays, tasks]);
+
+  const selectedEvents = useMemo(
+    () => events.filter((event) => parseIsoToDateKey(event.start_time) === selectedDateKey),
+    [events, selectedDateKey]
+  );
 
   const calendarCells = useMemo(() => {
     const year = monthDate.getFullYear();
@@ -121,12 +140,19 @@ export default function CalendarPage() {
     return cells;
   }, [eventsMap, monthDate]);
 
-  async function loadTodos() {
-    const { response, payload } = await apiFetch("/api/todos", { method: "GET" });
-    if (!response.ok) {
-      throw new Error(payload?.error || "Failed to load tasks");
+  async function loadCalendarData() {
+    const [taskResult, eventResult] = await Promise.all([
+      apiFetch("/api/tasks", { method: "GET" }),
+      apiFetch("/api/calendar/events", { method: "GET" }),
+    ]);
+    if (!taskResult.response.ok) {
+      throw new Error(taskResult.payload?.error || taskResult.payload?.detail || "Failed to load tasks");
     }
-    setTodos(Array.isArray(payload?.todos) ? payload.todos : []);
+    if (!eventResult.response.ok) {
+      throw new Error(eventResult.payload?.error || eventResult.payload?.detail || "Failed to load calendar events");
+    }
+    setTasks(Array.isArray(taskResult.payload?.tasks) ? taskResult.payload.tasks : []);
+    setEvents(Array.isArray(eventResult.payload?.events) ? eventResult.payload.events : []);
   }
 
   async function loadHolidays(year) {
@@ -149,21 +175,92 @@ export default function CalendarPage() {
 
   async function refreshCalendar() {
     const year = monthDate.getFullYear();
-    setStatus("Loading tasks and holidays...");
+    setStatus("Loading tasks, focus blocks, and holidays...");
     try {
-      await loadTodos();
-      const rows = await loadHolidays(year);
-      setStatus(`Loaded calendar with ${rows.length} holiday(s) for India.`);
+      await loadCalendarData();
+      try {
+        const rows = await loadHolidays(year);
+        setStatus(`Loaded tasks, focus blocks, and ${rows.length} holiday(s) for India.`);
+      } catch (holidayError) {
+        setStatus(`Tasks and focus blocks loaded. ${holidayError.message || "Holiday data is unavailable."}`);
+      }
     } catch (error) {
       setStatus(error.message || "Could not load calendar data.");
       setHolidays([]);
-      setTodos([]);
+      setTasks([]);
+      setEvents([]);
     }
   }
 
   useEffect(() => {
     refreshCalendar();
   }, [monthDate]);
+
+  useEffect(() => {
+    setEventStart(`${selectedDateKey}T10:00`);
+    setEventEnd(`${selectedDateKey}T10:25`);
+  }, [selectedDateKey]);
+
+  async function addEvent(event) {
+    event.preventDefault();
+    const title = eventTitle.trim();
+    if (!title || isSavingEvent) return;
+    setIsSavingEvent(true);
+    try {
+      const { response, payload } = await apiFetch("/api/calendar/events", {
+        method: "POST",
+        body: JSON.stringify({
+          title,
+          start_time: eventStart,
+          end_time: eventEnd,
+          linked_task_id: linkedTaskId ? Number(linkedTaskId) : null,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(payload?.error || payload?.detail || "Failed to schedule focus block");
+      }
+      setEventTitle("");
+      setLinkedTaskId("");
+      await loadCalendarData();
+      setStatus("Focus block scheduled.");
+    } catch (error) {
+      setStatus(error.message || "Failed to schedule focus block");
+    } finally {
+      setIsSavingEvent(false);
+    }
+  }
+
+  async function toggleEventStatus(event) {
+    const nextStatus = event.status === "completed" ? "scheduled" : "completed";
+    try {
+      const { response, payload } = await apiFetch(`/api/calendar/events/${event.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (!response.ok) {
+        throw new Error(payload?.error || payload?.detail || "Failed to update focus block");
+      }
+      await loadCalendarData();
+      setStatus("Focus block updated.");
+    } catch (error) {
+      setStatus(error.message || "Failed to update focus block");
+    }
+  }
+
+  async function deleteEvent(event) {
+    try {
+      const { response, payload } = await apiFetch(`/api/calendar/events/${event.id}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) {
+        throw new Error(payload?.error || payload?.detail || "Failed to delete focus block");
+      }
+      await loadCalendarData();
+      setStatus("Focus block deleted.");
+    } catch (error) {
+      setStatus(error.message || "Failed to delete focus block");
+    }
+  }
 
   return (
     <section
@@ -256,9 +353,11 @@ export default function CalendarPage() {
                           "truncate rounded px-1.5 py-0.5 text-[10px]",
                           event.type === "holiday"
                             ? "border border-amber-300/55 bg-amber-300/15 text-amber-100"
-                            : event.type === "done"
-                              ? "border border-emerald-300/45 bg-emerald-300/12 text-emerald-100"
-                              : "border border-cyan-300/45 bg-cyan-300/12 text-cyan-100",
+                            : event.type === "event"
+                              ? "border border-violet-300/45 bg-violet-300/12 text-violet-100"
+                              : event.type === "done"
+                                ? "border border-emerald-300/45 bg-emerald-300/12 text-emerald-100"
+                                : "border border-cyan-300/45 bg-cyan-300/12 text-cyan-100",
                         ].join(" ")}
                         title={event.text}
                       >
@@ -273,6 +372,91 @@ export default function CalendarPage() {
               );
             })}
           </div>
+        </motion.div>
+
+        <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5`}>
+          <h2 className="text-sm uppercase tracking-[0.18em] text-zinc-300">
+            Focus Blocks · {selectedDateKey}
+          </h2>
+          <form onSubmit={addEvent} className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            <input
+              value={eventTitle}
+              onChange={(event) => setEventTitle(event.target.value)}
+              placeholder="Focus block title"
+              required
+              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100 placeholder:text-zinc-500 lg:col-span-2"
+            />
+            <input
+              type="datetime-local"
+              value={eventStart}
+              onChange={(event) => setEventStart(event.target.value)}
+              required
+              aria-label="Focus block start"
+              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+            />
+            <input
+              type="datetime-local"
+              value={eventEnd}
+              onChange={(event) => setEventEnd(event.target.value)}
+              required
+              aria-label="Focus block end"
+              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+            />
+            <select
+              value={linkedTaskId}
+              onChange={(event) => setLinkedTaskId(event.target.value)}
+              aria-label="Link task"
+              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+            >
+              <option value="">No linked task</option>
+              {tasks.map((task) => (
+                <option key={task.id} value={task.id}>{task.title}</option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              disabled={isSavingEvent}
+              className="h-10 rounded-xl border border-cyan-300/40 bg-cyan-300/10 px-4 text-sm text-cyan-100 hover:bg-cyan-300/20 disabled:opacity-60 sm:col-span-2 lg:col-span-1"
+            >
+              Schedule Block
+            </button>
+          </form>
+
+          {selectedEvents.length === 0 ? (
+            <p className="mt-4 text-sm text-zinc-400">No focus blocks scheduled for this day.</p>
+          ) : (
+            <ul className="mt-4 space-y-2">
+              {selectedEvents.map((event) => (
+                <li key={event.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2">
+                  <div>
+                    <div className="text-sm text-zinc-100">{event.title}</div>
+                    <div className="text-xs text-zinc-400">
+                      {new Date(event.start_time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
+                      {" – "}
+                      {new Date(event.end_time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
+                      {" · "}{event.status}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleEventStatus(event)}
+                      className="rounded-lg border border-white/20 bg-white/5 px-3 py-1 text-xs text-zinc-200 hover:bg-white/10"
+                    >
+                      {event.status === "completed" ? "Reopen" : "Complete"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteEvent(event)}
+                      className="rounded-lg border border-rose-300/30 bg-rose-300/5 px-3 py-1 text-xs text-rose-200 hover:bg-rose-300/10"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
         </motion.div>
 
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5`}>

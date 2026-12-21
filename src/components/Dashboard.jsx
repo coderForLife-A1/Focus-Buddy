@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
+import { useLocation } from "react-router-dom";
 import { apiFetch } from "../lib/api";
 import CommandBar from "./CommandBar";
 import FocusSessionMonitor from "./FocusSessionMonitor";
@@ -45,6 +46,15 @@ function formatTime(seconds) {
   return `${minutes}:${remainder}`;
 }
 
+function formatFocusMinutes(value) {
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes) || minutes <= 0) return "0 min";
+  const wholeMinutes = Math.round(minutes);
+  const hours = Math.floor(wholeMinutes / 60);
+  const remainder = wholeMinutes % 60;
+  return hours ? `${hours}h ${remainder}m` : `${remainder} min`;
+}
+
 function parseFallbackTasks(payload) {
   if (Array.isArray(payload?.tasks)) {
     return payload.tasks;
@@ -85,16 +95,12 @@ function stripWakeWord(transcript) {
 
 export default function Dashboard() {
   useDocumentTitleScramble("Focus Buddy | Cipher Dashboard");
+  const location = useLocation();
 
   const [tasks, setTasks] = useState([]);
-  const [feed, setFeed] = useState([
-    {
-      id: "boot-1",
-      role: "cipher",
-      text: "Cipher online. Ask for summaries, humanized text, or timer commands.",
-      ts: new Date().toISOString(),
-    },
-  ]);
+  const [overview, setOverview] = useState(null);
+  const [overviewError, setOverviewError] = useState("");
+  const [feed, setFeed] = useState([]);
   const [command, setCommand] = useState("");
   const [durationMinutes, setDurationMinutes] = useState(25);
   const [remainingSeconds, setRemainingSeconds] = useState(25 * 60);
@@ -203,6 +209,28 @@ export default function Dashboard() {
   }, [isRunning]);
 
   useEffect(() => {
+    let active = true;
+
+    apiFetch("/api/analytics/overview", { method: "GET" })
+      .then(({ response, payload }) => {
+        if (!response.ok) {
+          throw new Error(payload?.detail || payload?.error || "Failed to load analytics");
+        }
+        if (active) {
+          setOverview(payload);
+          setOverviewError("");
+        }
+      })
+      .catch((error) => {
+        if (active) setOverviewError(error.message || "Failed to load analytics");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     const loadTasks = async () => {
       try {
         const { response, payload } = await apiFetch("/api/tasks", {
@@ -213,8 +241,7 @@ export default function Dashboard() {
           throw new Error(payload?.error || "Failed to load tasks");
         }
 
-        const rows = Array.isArray(payload?.todos) ? payload.todos : [];
-        setTasks(rows);
+        setTasks(parseFallbackTasks(payload));
       } catch (err) {
         setFeed((prevFeed) => [
           {
@@ -523,6 +550,84 @@ export default function Dashboard() {
         initial="hidden"
         animate="visible"
       >
+        <motion.section
+          variants={panelIntroVariants}
+          className={`${GLASS_PANEL} p-5 md:col-span-12`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm uppercase tracking-[0.22em] text-cyan-200/80">
+                Focus Analytics
+              </h2>
+              <p className="mt-1 text-xs text-zinc-400">
+                Persistent activity from your sessions and tasks.
+              </p>
+            </div>
+            {overviewError ? (
+              <p role="status" className="text-sm text-rose-300">{overviewError}</p>
+            ) : null}
+          </div>
+          {overview ? (
+            <>
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                {[
+                  ["Total focus", formatFocusMinutes(overview.total_focus_minutes)],
+                  ["Average focus score", `${Number(overview.average_focus_score) || 0}%`],
+                  ["Daily streak", `${Number(overview.current_daily_streak) || 0} days`],
+                  ["Tamper incidents", Number(overview.tamper_incident_count) || 0],
+                  ["Tasks completed", `${Number(overview.task_completion_rate) || 0}%`],
+                ].map(([label, value]) => (
+                  <div key={label} className="rounded-xl border border-white/10 bg-white/5 p-3">
+                    <p className="text-xs text-zinc-400">{label}</p>
+                    <p className="mt-1 text-xl font-semibold text-cyan-100">{value}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-5">
+                <h3 className="mb-3 text-xs uppercase tracking-[0.16em] text-zinc-400">
+                  Focus minutes · last 7 days
+                </h3>
+                {Array.isArray(overview.last_7_days) && overview.last_7_days.some(
+                  (day) => Number(day.focus_minutes) > 0
+                ) ? (
+                  <div className="flex h-32 items-end gap-2">
+                    {overview.last_7_days.map((day) => {
+                      const focusMinutes = Number(day.focus_minutes);
+                      const safeMinutes = Number.isFinite(focusMinutes) ? Math.max(0, focusMinutes) : 0;
+                      const maxMinutes = Math.max(
+                        1,
+                        ...overview.last_7_days.map((item) => {
+                          const minutes = Number(item.focus_minutes);
+                          return Number.isFinite(minutes) ? Math.max(0, minutes) : 0;
+                        })
+                      );
+                      return (
+                        <div
+                          key={day.date}
+                          className="flex h-full flex-1 flex-col items-center justify-end gap-1"
+                          title={`${day.date}: ${safeMinutes} focus minutes`}
+                        >
+                          <div
+                            className="w-full rounded-t bg-cyan-300/70"
+                            style={{ height: `${safeMinutes ? Math.max(4, (safeMinutes / maxMinutes) * 100) : 0}%` }}
+                          />
+                          <span className="text-[10px] text-zinc-400">
+                            {String(day.date).slice(5)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-sm text-zinc-400">No focus sessions in the last 7 days.</p>
+                )}
+              </div>
+            </>
+          ) : overviewError ? null : (
+            <p className="mt-4 text-sm text-zinc-400">Loading analytics...</p>
+          )}
+        </motion.section>
+
         <motion.section variants={panelIntroVariants} className={`${GLASS_PANEL} p-5 md:col-span-3`}>
           <h2 className="mb-3 text-sm uppercase tracking-[0.22em] text-cyan-200/80">
             <TextScramble text="LOCAL TASKS" />
@@ -539,19 +644,19 @@ export default function Dashboard() {
                   className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-zinc-100"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <p className={task.isDone ? "text-zinc-500 line-through" : "text-zinc-100"}>
+                    <p className={task.status === "completed" || task.isDone ? "text-zinc-500 line-through" : "text-zinc-100"}>
                       <TextScramble text={task.title} />
                     </p>
                     <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] ${task.isDone ? "bg-zinc-700 text-zinc-300" : "bg-cyan-400/20 text-cyan-200"
+                      className={`rounded-full px-2 py-0.5 text-[11px] ${task.status === "completed" || task.isDone ? "bg-zinc-700 text-zinc-300" : "bg-cyan-400/20 text-cyan-200"
                         }`}
                     >
-                      <TextScramble text={task.isDone ? "DONE" : "OPEN"} />
+                      <TextScramble text={task.status === "completed" || task.isDone ? "DONE" : "OPEN"} />
                     </span>
                   </div>
-                  {task.dueDate ? (
+                  {task.due_date || task.dueDate ? (
                     <p className="mt-1 text-xs text-zinc-400">
-                      <TextScramble text={`DUE ${task.dueDate}`} />
+                      <TextScramble text={`DUE ${task.due_date || task.dueDate}`} />
                     </p>
                   ) : null}
                 </div>
@@ -621,7 +726,9 @@ export default function Dashboard() {
             <TextScramble text="CIPHER INTELLIGENCE" />
           </h2>
           <div className="space-y-2 overflow-y-auto pr-1" style={{ maxHeight: "68vh" }}>
-            {feed.map((entry) => (
+            {feed.length === 0 ? (
+              <p className="text-sm text-zinc-400">No recent assistant activity.</p>
+            ) : feed.map((entry) => (
               <article
                 key={entry.id}
                 className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-zinc-100"
@@ -638,7 +745,10 @@ export default function Dashboard() {
         </motion.section>
       </motion.div>
 
-      <FocusSessionMonitor />
+      <FocusSessionMonitor
+        taskId={location.state?.focusTaskId ?? null}
+        autoStartTask={Boolean(location.state?.focusTaskId)}
+      />
 
       <CommandBar
         command={command}
