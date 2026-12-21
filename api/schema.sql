@@ -79,6 +79,17 @@ CREATE TABLE IF NOT EXISTS focus_session_events (
   occurred_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS session_summaries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL UNIQUE REFERENCES focus_runs(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  summary_text TEXT NOT NULL,
+  focus_grade TEXT NOT NULL,
+  action_items_json TEXT NOT NULL,
+  engine_used TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS focus_calibrations (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   neutral_ear REAL NOT NULL,
@@ -150,6 +161,8 @@ CREATE INDEX IF NOT EXISTS ix_focus_telemetry_user_run
   ON focus_telemetry (user_id, run_id);
 CREATE INDEX IF NOT EXISTS ix_focus_session_events_user_run
   ON focus_session_events (user_id, run_id);
+CREATE INDEX IF NOT EXISTS ix_session_summaries_user_session
+  ON session_summaries (user_id, session_id);
 CREATE INDEX IF NOT EXISTS ix_todos_user_done_id
   ON todos (user_id, is_done, id);
 CREATE INDEX IF NOT EXISTS ix_todos_user_due_date

@@ -40,6 +40,7 @@ from api.database import (
     FocusSession,
     FocusSessionEvent,
     FocusTelemetry,
+    SessionSummary,
     Task,
     check_database,
     database_session,
@@ -48,6 +49,7 @@ from api.database import (
     initialize_database,
 )
 from api.focus_monitor import FocusMonitor, FocusState
+from api.summarizer import SummarizerService
 from api.index import app as flask_app
 
 
@@ -60,6 +62,7 @@ FROZEN_FRAME_VARIANCE = 0.1
 FROZEN_FRAME_LIMIT = 8
 FROZEN_FRAME_DELTA = 0.1
 SESSION_LOCK = threading.RLock()
+SESSION_SUMMARY_LOCK = threading.RLock()
 ACTIVE_SESSIONS: Dict[str, dict] = {}
 ALLOWED_SESSION_TRANSITIONS = {
     "IDLE": {"CALIBRATING"},
@@ -239,6 +242,43 @@ def _session_response(run: FocusRun, runtime: Optional[dict] = None) -> dict:
         "focus_state": (runtime or {}).get("last_focus_state", "ABSENT"),
         "tamper_reason": (runtime or {}).get("tamper_reason") or run.tamper_reason,
     }
+
+
+def _session_summary_response(summary: SessionSummary, run: FocusRun) -> dict:
+    return {
+        "id": summary.id,
+        "session_id": summary.session_id,
+        "user_id": summary.user_id,
+        "summary_text": summary.summary_text,
+        "focus_score": round(float(run.focus_score or 0.0), 1),
+        "focus_grade": summary.focus_grade,
+        "action_items": json.loads(summary.action_items_json),
+        "engine_used": summary.engine_used,
+        "created_at": summary.created_at,
+    }
+
+
+def _get_or_create_session_summary(db, run: FocusRun) -> dict:
+    summary = db.scalar(
+        select(SessionSummary).where(
+            SessionSummary.session_id == run.id,
+            SessionSummary.user_id == run.user_id,
+        )
+    )
+    if summary is None:
+        generated = SummarizerService().generate(run)
+        summary = SessionSummary(
+            session_id=run.id,
+            user_id=run.user_id,
+            summary_text=generated["summary_text"],
+            focus_grade=generated["focus_grade"],
+            action_items_json=json.dumps(generated["action_items"], ensure_ascii=False),
+            engine_used=generated["engine_used"],
+            created_at=_utc_now_iso(),
+        )
+        db.add(summary)
+        db.flush()
+    return _session_summary_response(summary, run)
 
 
 def _activate_focus_run(db, run: FocusRun, runtime: dict, now: float) -> None:
@@ -864,70 +904,101 @@ def complete_focus_run(
     with SESSION_LOCK:
         with database_session() as db:
             run = _owned_run(db, run_id, current_user.user_id)
-            if run.state == "COMPLETED":
-                saved_session = db.scalar(
-                    select(FocusSession).where(FocusSession.client_session_id == run_id)
+            saved_session = db.scalar(
+                select(FocusSession).where(
+                    FocusSession.client_session_id == run_id,
+                    FocusSession.user_id == current_user.user_id,
                 )
+            )
+            if run.ended_at and saved_session is not None:
                 result = _session_response(run, runtime)
-                if saved_session:
-                    result.update(
-                        {
-                            "session_ms": saved_session.session_ms,
-                            "focus_ms": saved_session.focus_ms,
-                            "focus_rate": saved_session.focus_rate,
-                        }
-                    )
-                return result
-            if runtime is not None:
-                _check_heartbeat(db, run, runtime, time.monotonic())
-            ended_at = _utc_now_iso()
-            session_ms = max(
-                0,
-                int((datetime.fromisoformat(ended_at) - datetime.fromisoformat(run.started_at)).total_seconds() * 1000),
-            )
-            monitored_seconds = (
-                run.focused_seconds
-                + run.distracted_seconds
-                + run.drowsy_seconds
-                + run.absent_seconds
-            )
-            if monitored_seconds:
-                focus_rate = 100.0 * run.focused_seconds / monitored_seconds
-                run.focus_score = focus_rate
-            else:
-                focus_rate = (
-                    100.0 * run.focused_frame_count / run.frame_count if run.frame_count else 0.0
+                result.update(
+                    {
+                        "session_ms": saved_session.session_ms,
+                        "focus_ms": saved_session.focus_ms,
+                        "focus_rate": saved_session.focus_rate,
+                    }
                 )
-            focus_ms = min(session_ms, round(session_ms * focus_rate / 100.0))
-            saved_session = FocusSession(
-                user_id=current_user.user_id,
-                task_id=run.task_id,
-                client_session_id=run_id,
-                started_at=run.started_at,
-                ended_at=ended_at,
-                session_ms=session_ms,
-                focus_ms=focus_ms,
-                focus_rate=focus_rate,
-                distraction_count=run.distraction_count,
-                final_state="TAMPERED" if run.state == "TAMPERED" else "COMPLETED",
-                created_at=ended_at,
-            )
-            db.add(saved_session)
-            run.ended_at = ended_at
-            if run.state != "TAMPERED":
-                _transition(db, run, "COMPLETED")
-            result = _session_response(run, runtime)
-            result.update(
-                {
-                    "session_ms": session_ms,
-                    "focus_ms": focus_ms,
-                    "focus_rate": focus_rate,
-                }
-            )
-        if runtime is not None:
-            runtime["monitor"].close()
-        ACTIVE_SESSIONS.pop(run_id, None)
-        return result
+            else:
+                if runtime is not None:
+                    _check_heartbeat(db, run, runtime, time.monotonic())
+                ended_at = _utc_now_iso()
+                session_ms = max(
+                    0,
+                    int(
+                        (
+                            datetime.fromisoformat(ended_at)
+                            - datetime.fromisoformat(run.started_at)
+                        ).total_seconds()
+                        * 1000
+                    ),
+                )
+                monitored_seconds = (
+                    run.focused_seconds
+                    + run.distracted_seconds
+                    + run.drowsy_seconds
+                    + run.absent_seconds
+                )
+                if monitored_seconds:
+                    focus_rate = 100.0 * run.focused_seconds / monitored_seconds
+                    run.focus_score = focus_rate
+                else:
+                    focus_rate = (
+                        100.0 * run.focused_frame_count / run.frame_count
+                        if run.frame_count
+                        else 0.0
+                    )
+                focus_ms = min(session_ms, round(session_ms * focus_rate / 100.0))
+                saved_session = FocusSession(
+                    user_id=current_user.user_id,
+                    task_id=run.task_id,
+                    client_session_id=run_id,
+                    started_at=run.started_at,
+                    ended_at=ended_at,
+                    session_ms=session_ms,
+                    focus_ms=focus_ms,
+                    focus_rate=focus_rate,
+                    distraction_count=run.distraction_count,
+                    final_state="TAMPERED" if run.state == "TAMPERED" else "COMPLETED",
+                    created_at=ended_at,
+                )
+                db.add(saved_session)
+                run.ended_at = ended_at
+                if run.state != "TAMPERED":
+                    _transition(db, run, "COMPLETED")
+                result = _session_response(run, runtime)
+                result.update(
+                    {
+                        "session_ms": session_ms,
+                        "focus_ms": focus_ms,
+                        "focus_rate": focus_rate,
+                    }
+                )
+    if runtime is not None:
+        runtime["monitor"].close()
+    ACTIVE_SESSIONS.pop(run_id, None)
+    with SESSION_SUMMARY_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            result["summary"] = _get_or_create_session_summary(db, run)
+    return result
+
+
+@app.get("/api/sessions/{run_id}/summary")
+@app.get("/sessions/{run_id}/summary", include_in_schema=False)
+def get_focus_session_summary(
+    run_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    with SESSION_SUMMARY_LOCK:
+        with database_session() as db:
+            run = _owned_run(db, run_id, current_user.user_id)
+            if not run.ended_at:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Session summary is not available until completion",
+                )
+            return _get_or_create_session_summary(db, run)
 
 
 app.add_api_route("/health", _health_response, methods=["GET"])

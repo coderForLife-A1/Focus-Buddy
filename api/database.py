@@ -155,6 +155,25 @@ class FocusSessionEvent(Base):
     occurred_at: Mapped[str] = mapped_column(String, nullable=False)
 
 
+class SessionSummary(Base):
+    __tablename__ = "session_summaries"
+    __table_args__ = (
+        UniqueConstraint("session_id", name="uq_session_summaries_session"),
+        Index("ix_session_summaries_user_session", "user_id", "session_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("focus_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    summary_text: Mapped[str] = mapped_column(Text, nullable=False)
+    focus_grade: Mapped[str] = mapped_column(String, nullable=False)
+    action_items_json: Mapped[str] = mapped_column(Text, nullable=False)
+    engine_used: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
 class FocusCalibration(Base):
     __tablename__ = "focus_calibrations"
 
@@ -684,6 +703,7 @@ def check_database() -> None:
             "focus_runs",
             "focus_telemetry",
             "focus_session_events",
+            "session_summaries",
             "todos",
             "tasks",
             "calendar_events",

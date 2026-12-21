@@ -53,6 +53,9 @@ export default function HistoryPage() {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
   const [sessions, setSessions] = useState([]);
+  const [selectedSession, setSelectedSession] = useState(null);
+  const [sessionSummary, setSessionSummary] = useState(null);
+  const [summaryStatus, setSummaryStatus] = useState("");
   const [status, setStatus] = useState("Loading history...");
   const [isLoading, setIsLoading] = useState(false);
   const [summary, setSummary] = useState({
@@ -100,6 +103,39 @@ export default function HistoryPage() {
   useEffect(() => {
     loadHistory();
   }, [query]);
+
+  useEffect(() => {
+    if (!selectedSession) return undefined;
+    let active = true;
+    setSessionSummary(null);
+    if (!selectedSession.client_session_id) {
+      setSummaryStatus("No summary is available for this legacy session.");
+      return () => {
+        active = false;
+      };
+    }
+
+    setSummaryStatus("Loading session summary...");
+    apiFetch(
+      `/api/sessions/${encodeURIComponent(selectedSession.client_session_id)}/summary`,
+      { method: "GET" }
+    )
+      .then(({ response, payload }) => {
+        if (!active) return;
+        if (!response.ok) {
+          throw new Error(payload?.detail || payload?.error || "Could not load session summary.");
+        }
+        setSessionSummary(payload);
+        setSummaryStatus("");
+      })
+      .catch((error) => {
+        if (active) setSummaryStatus(error.message || "Could not load session summary.");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedSession]);
 
   async function clearHistory() {
     const confirmed = window.confirm("Are you sure to delete session history? This cannot be undone.");
@@ -213,6 +249,7 @@ export default function HistoryPage() {
                     <th className="px-4 py-3 text-left">Focus</th>
                     <th className="px-4 py-3 text-left">Focus Rate</th>
                     <th className="px-4 py-3 text-left">Distractions</th>
+                    <th className="px-4 py-3 text-left">Details</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -225,6 +262,15 @@ export default function HistoryPage() {
                         <td className="px-4 py-3 text-zinc-300">{fmtTime(session.focus_ms)}</td>
                         <td className={`px-4 py-3 font-medium ${rateClass(rate)}`}>{rate}%</td>
                         <td className="px-4 py-3 text-zinc-300">{Number(session.distraction_count || 0)}</td>
+                        <td className="px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSession(session)}
+                            className="rounded-lg border border-cyan-300/30 bg-cyan-300/10 px-3 py-1 text-xs text-cyan-100 hover:bg-cyan-300/20"
+                          >
+                            View summary
+                          </button>
+                        </td>
                       </tr>
                     );
                   })}
@@ -234,6 +280,68 @@ export default function HistoryPage() {
           )}
         </motion.div>
       </motion.div>
+      {selectedSession ? (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/70"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setSelectedSession(null);
+          }}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="history-summary-title"
+            className="h-full w-full max-w-xl overflow-y-auto border-l border-white/10 bg-[#111115] p-6 text-zinc-100 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-xs uppercase tracking-[0.2em] text-cyan-300/80">Session detail</p>
+                <h2 id="history-summary-title" className="mt-1 text-xl font-semibold text-cyan-100">
+                  Focus summary
+                </h2>
+                <p className="mt-1 text-xs text-zinc-400">
+                  {selectedSession.ended_at
+                    ? new Date(selectedSession.ended_at).toLocaleString()
+                    : "Session"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedSession(null)}
+                className="rounded-lg border border-white/20 px-3 py-1 text-sm text-zinc-300 hover:bg-white/10"
+              >
+                Close
+              </button>
+            </div>
+            {summaryStatus ? (
+              <p className="mt-5 text-sm text-zinc-400">{summaryStatus}</p>
+            ) : null}
+            {sessionSummary ? (
+              <>
+                <div className="mt-5 flex items-center gap-3">
+                  <span className="text-sm text-zinc-400">Focus grade</span>
+                  <span className="rounded-full border border-cyan-300/40 bg-cyan-300/10 px-3 py-1 text-lg font-semibold text-cyan-100">
+                    {sessionSummary.focus_grade}
+                  </span>
+                  <span className="text-sm text-zinc-300">
+                    {Number(sessionSummary.focus_score || 0).toFixed(1)}%
+                  </span>
+                </div>
+                <p className="mt-4 whitespace-pre-line text-sm leading-6 text-zinc-300">
+                  {sessionSummary.summary_text}
+                </p>
+                <h3 className="mt-6 text-sm font-semibold text-cyan-100">Next-session actions</h3>
+                <ul className="mt-2 list-inside list-disc space-y-2 text-sm text-zinc-300">
+                  {(sessionSummary.action_items || []).map((item, index) => (
+                    <li key={`${index}-${item}`}>{item}</li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
+          </aside>
+        </div>
+      ) : null}
     </section>
   );
 }

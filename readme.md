@@ -98,7 +98,7 @@ The local FastAPI server and Vercel Flask entry point expose the following route
 | Authentication | `GET /api/auth/config`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` |
 | Microsoft sign-in | `GET /api/auth/msal/login`, `GET /api/auth/msal/callback`, `POST /api/auth/msal/exchange` |
 | Calibration | `GET /api/calibration`, `POST /api/calibration` |
-| Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/complete` |
+| Focus monitoring | `POST /api/sessions/start`, `POST /api/sessions/{id}/frame`, `POST /api/sessions/{id}/telemetry`, `GET /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/complete`, `GET /api/sessions/{id}/summary` |
 | Cipher and AI | `GET /api/ai-config`, `POST /api/ai-summarize`, `POST /api/cipher`, `POST /api/cipher/intent` |
 | Focus and insights | `GET`, `POST`, and `DELETE /api/focus-sessions`; `GET /api/velocity` |
 | Tasks | Authenticated `GET`, `POST /tasks`; `PATCH`, `DELETE /tasks/{id}` (also available under `/api`) |
@@ -106,6 +106,8 @@ The local FastAPI server and Vercel Flask entry point expose the following route
 
 Authenticated API requests use bearer tokens. Tasks, calendar events, and focus sessions are scoped to the signed-in account. Focus sessions started from a task retain that task's ID.
 The focus monitor starts a per-user calibration when no saved baseline exists, then accepts signed HMAC-SHA256 metric batches with strictly increasing sequence numbers. The session producer receives its per-session `hmac_secret` once from the authenticated start response; each five-second batch signs `session_id`, `seq`, millisecond `timestamp`, focused/distracted/drowsy/absent seconds, `avg_ear`, and `tamper_flags`. Signatures use UTF-8 fields separated by `|`, with durations formatted to three decimal places, `avg_ear` to five decimal places, and `tamper_flags` serialized as compact JSON. The backend persists the secret and aggregates in SQLite, rejects invalid signatures/replays with `403`, and marks sustained frozen frames or telemetry gaps over eight seconds as tampering. Tampered sessions cannot receive further focus credit and remain tampered when finalized.
+
+Completed focus sessions receive a persisted, user-scoped summary with a focus grade, signal breakdown, integrity status, and next-session actions. Summary generation uses the local deterministic engine; it may optionally ask an Ollama runtime at `127.0.0.1:11434` to rephrase the narrative. It does not send session data to cloud AI providers.
 
 ## Tests and Build
 
