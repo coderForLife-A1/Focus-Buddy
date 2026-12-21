@@ -6,7 +6,7 @@ export default function ContactPage() {
             <header className="mb-6">
                 <h1 className="text-2xl font-semibold tracking-wide text-gray-100 md:text-3xl">Contact</h1>
                 <p className="mt-2 text-sm text-zinc-400 md:text-base">
-                    Send a note and I will get back to you as soon as possible.
+                    Contact submissions are not configured for this application.
                 </p>
             </header>
 

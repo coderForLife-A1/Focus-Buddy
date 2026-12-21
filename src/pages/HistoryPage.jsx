@@ -57,6 +57,8 @@ export default function HistoryPage() {
   const [sessionSummary, setSessionSummary] = useState(null);
   const [summaryStatus, setSummaryStatus] = useState("");
   const [status, setStatus] = useState("Loading history...");
+  const [overview, setOverview] = useState(null);
+  const [overviewStatus, setOverviewStatus] = useState("Loading analytics...");
   const [isLoading, setIsLoading] = useState(false);
   const [summary, setSummary] = useState({
     total_sessions: 0,
@@ -73,10 +75,25 @@ export default function HistoryPage() {
     return q ? `?${q}` : "";
   }, [fromDate, toDate]);
 
+  async function loadOverview() {
+    setOverviewStatus("Loading analytics...");
+    try {
+      const { response, payload } = await apiFetch("/api/analytics/overview", { method: "GET" });
+      if (!response.ok) {
+        throw new Error(payload?.detail || payload?.error || "Could not load analytics");
+      }
+      setOverview(payload);
+      setOverviewStatus("");
+    } catch (error) {
+      setOverview(null);
+      setOverviewStatus(error.message || "Unable to load analytics.");
+    }
+  }
+
   async function loadHistory() {
     setIsLoading(true);
     try {
-      const { response, payload } = await apiFetch(`/api/focus-sessions${query}`, { method: "GET" });
+      const { response, payload } = await apiFetch(`/api/sessions${query}`, { method: "GET" });
       if (!response.ok) {
         const reason = payload?.details?.reason || payload?.error || "Could not load history";
         throw new Error(reason);
@@ -102,6 +119,7 @@ export default function HistoryPage() {
 
   useEffect(() => {
     loadHistory();
+    loadOverview();
   }, [query]);
 
   useEffect(() => {
@@ -145,7 +163,7 @@ export default function HistoryPage() {
 
     setIsLoading(true);
     try {
-      const { response, payload } = await apiFetch("/api/focus-sessions", { method: "DELETE" });
+      const { response, payload } = await apiFetch("/api/sessions", { method: "DELETE" });
       if (!response.ok) {
         const reason = payload?.details?.reason || payload?.error || "Failed to delete history";
         throw new Error(reason);
@@ -217,6 +235,71 @@ export default function HistoryPage() {
           <p className="mt-3 text-xs text-zinc-400">{status}</p>
         </motion.div>
 
+        <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5`}>
+          <h2 className="text-sm uppercase tracking-[0.18em] text-cyan-200/80">
+            All-time analytics
+          </h2>
+          {overview ? (
+            <>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                {[
+                  ["Total focus", fmtTime(Number(overview.total_focus_minutes || 0) * 60000)],
+                  ["Average focus score", `${Number(overview.average_focus_score) || 0}%`],
+                  ["Daily streak", `${Number(overview.current_daily_streak) || 0} days`],
+                  ["Tamper incidents", Number(overview.tamper_incident_count) || 0],
+                  ["Task completion", `${Number(overview.task_completion_rate) || 0}%`],
+                ].map(([label, value]) => (
+                  <div key={label} className="rounded-xl border border-white/10 bg-white/5 p-3">
+                    <p className="text-xs text-zinc-400">{label}</p>
+                    <p className="mt-1 text-lg font-semibold text-cyan-100">{value}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-5">
+                <h3 className="mb-3 text-xs uppercase tracking-[0.16em] text-zinc-400">
+                  Focus minutes · last 7 days
+                </h3>
+                {Array.isArray(overview.last_7_days) && overview.last_7_days.some(
+                  (day) => Number(day.focus_minutes) > 0
+                ) ? (
+                  <div className="flex h-28 items-end gap-2">
+                    {overview.last_7_days.map((day) => {
+                      const focusMinutes = Number(day.focus_minutes);
+                      const safeMinutes = Number.isFinite(focusMinutes) ? Math.max(0, focusMinutes) : 0;
+                      const maxMinutes = Math.max(
+                        1,
+                        ...overview.last_7_days.map((item) => {
+                          const minutes = Number(item.focus_minutes);
+                          return Number.isFinite(minutes) ? Math.max(0, minutes) : 0;
+                        })
+                      );
+                      return (
+                        <div
+                          key={day.date}
+                          className="flex h-full flex-1 flex-col items-center justify-end gap-1"
+                          title={`${day.date}: ${safeMinutes} focus minutes`}
+                        >
+                          <div
+                            className="w-full rounded-t bg-cyan-300/70"
+                            style={{ height: `${safeMinutes ? Math.max(4, (safeMinutes / maxMinutes) * 100) : 0}%` }}
+                          />
+                          <span className="text-[10px] text-zinc-400">{String(day.date).slice(5)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-sm text-zinc-400">No focus sessions in the last 7 days.</p>
+                )}
+              </div>
+            </>
+          ) : (
+            <p className={`mt-3 text-sm ${overviewStatus.startsWith("Unable") || overviewStatus.startsWith("Could not") ? "text-rose-300" : "text-zinc-400"}`}>
+              {overviewStatus}
+            </p>
+          )}
+        </motion.div>
+
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} grid gap-2 p-5 md:grid-cols-4`}>
           <div className="rounded-xl border border-white/10 bg-white/5 p-3 text-center">
             <div className="text-2xl font-semibold text-cyan-100">{summary.total_sessions}</div>
@@ -254,7 +337,8 @@ export default function HistoryPage() {
                 </thead>
                 <tbody>
                   {sessions.map((session) => {
-                    const rate = Math.round(Number(session.focus_rate || 0));
+                    const rawRate = Number(session.focus_rate || 0);
+                    const rate = Number.isFinite(rawRate) ? Math.round(rawRate) : 0;
                     return (
                       <tr key={String(session.id)} className="border-t border-white/10">
                         <td className="px-4 py-3 text-zinc-200">{new Date(session.ended_at).toLocaleString()}</td>

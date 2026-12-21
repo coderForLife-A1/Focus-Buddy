@@ -3,7 +3,7 @@ import os
 import re
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
@@ -12,7 +12,7 @@ from urllib import request as urlrequest
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, make_response, redirect, request
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
 from api.auth import (
     AuthError,
@@ -27,6 +27,7 @@ from api.auth import (
 from api.database import (
     CalendarEvent,
     FocusSession,
+    FocusSessionEvent,
     Summary,
     Task,
     Todo,
@@ -1364,6 +1365,99 @@ def list_focus_sessions():
         return jsonify({"sessions": sessions, "summary": summary})
     except Exception as exc:
         return _json_error("Failed to fetch focus sessions", 500, {"reason": str(exc)})
+
+
+@app.route("/analytics/overview", methods=["GET"])
+@app.route("/api/analytics/overview", methods=["GET"])
+def analytics_overview():
+    user_id, user_error = _get_request_user_id()
+    if user_error:
+        return _unauthorized_response(user_error)
+
+    today = datetime.now(timezone.utc).date()
+    first_chart_day = today - timedelta(days=6)
+    focus_date = func.date(FocusSession.ended_at)
+    try:
+        with database_session() as db:
+            total_focus_ms, average_focus_score, total_sessions = db.execute(
+                select(
+                    func.coalesce(func.sum(FocusSession.focus_ms), 0),
+                    func.coalesce(func.avg(FocusSession.focus_rate), 0.0),
+                    func.count(FocusSession.id),
+                ).where(FocusSession.user_id == user_id)
+            ).one()
+            grouped_focus = db.execute(
+                select(
+                    focus_date.label("focus_date"),
+                    func.coalesce(func.sum(FocusSession.focus_ms), 0).label("focus_ms"),
+                )
+                .where(FocusSession.user_id == user_id)
+                .group_by(focus_date)
+            ).all()
+            total_tasks, completed_tasks = db.execute(
+                select(
+                    func.count(Task.id),
+                    func.coalesce(
+                        func.sum(case((Task.status == "completed", 1), else_=0)),
+                        0,
+                    ),
+                ).where(Task.user_id == user_id)
+            ).one()
+            tamper_incidents = db.scalar(
+                select(func.count(func.distinct(FocusSessionEvent.run_id))).where(
+                    FocusSessionEvent.user_id == user_id,
+                    FocusSessionEvent.event_type == "TAMPERED",
+                )
+            ) or 0
+
+        focus_by_day = {
+            str(day): max(0, int(milliseconds or 0))
+            for day, milliseconds in grouped_focus
+            if day
+        }
+        active_days = {
+            date.fromisoformat(day)
+            for day, milliseconds in focus_by_day.items()
+            if milliseconds > 0
+        }
+        streak_day = today if today in active_days else today - timedelta(days=1)
+        current_streak = 0
+        while streak_day in active_days:
+            current_streak += 1
+            streak_day -= timedelta(days=1)
+
+        last_7_days = [
+            {
+                "date": (first_chart_day + timedelta(days=offset)).isoformat(),
+                "focus_minutes": round(
+                    focus_by_day.get(
+                        (first_chart_day + timedelta(days=offset)).isoformat(),
+                        0,
+                    )
+                    / 60_000,
+                    2,
+                ),
+            }
+            for offset in range(7)
+        ]
+        completion_rate = (
+            100.0 * int(completed_tasks) / int(total_tasks) if total_tasks else 0.0
+        )
+        return jsonify(
+            {
+                "total_focus_minutes": round(int(total_focus_ms) / 60_000, 2),
+                "average_focus_score": round(float(average_focus_score or 0.0), 1),
+                "current_daily_streak": current_streak,
+                "tamper_incident_count": int(tamper_incidents),
+                "task_completion_rate": round(completion_rate, 1),
+                "completed_tasks": int(completed_tasks),
+                "total_tasks": int(total_tasks),
+                "total_sessions": int(total_sessions),
+                "last_7_days": last_7_days,
+            }
+        )
+    except Exception as exc:
+        return _json_error("Failed to fetch analytics overview", 500, {"reason": str(exc)})
 
 
 @app.route("/api/focus-sessions", methods=["DELETE"])

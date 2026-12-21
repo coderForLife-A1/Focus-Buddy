@@ -20,7 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from starlette.middleware.wsgi import WSGIMiddleware
 
 from api.auth import (
@@ -813,14 +813,28 @@ def accept_focus_telemetry(
 
 @app.get("/api/sessions")
 @app.get("/sessions", include_in_schema=False)
-def list_focus_runs(current_user: AuthenticatedUser = Depends(get_current_user)):
+def list_focus_runs(
+    from_date: Optional[str] = Query(default=None, alias="from"),
+    to_date: Optional[str] = Query(default=None, alias="to"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    for label, value in (("from", from_date), ("to", to_date)):
+        if value:
+            try:
+                datetime.strptime(value, "%Y-%m-%d")
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{label} must be in YYYY-MM-DD format",
+                ) from exc
+
     with database_session() as db:
-        rows = db.scalars(
-            select(FocusSession)
-            .where(FocusSession.user_id == current_user.user_id)
-            .order_by(FocusSession.id.desc())
-            .limit(100)
-        ).all()
+        query = select(FocusSession).where(FocusSession.user_id == current_user.user_id)
+        if from_date:
+            query = query.where(func.date(FocusSession.ended_at) >= from_date)
+        if to_date:
+            query = query.where(func.date(FocusSession.ended_at) <= to_date)
+        rows = db.scalars(query.order_by(FocusSession.id.desc()).limit(100)).all()
         sessions = [
             {
                 column.name: getattr(row, column.name)
