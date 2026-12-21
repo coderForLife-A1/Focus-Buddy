@@ -2,7 +2,7 @@
 
 Focus Buddy is a productivity workspace for focused work, task planning, and personal progress tracking. Its Cipher command assistant brings timer controls and AI-powered help into a single dashboard.
 
-## What You Can Do
+## What Can Be Done
 
 - **Focus with Cipher:** Use a built-in focus timer, enter commands, or enable supported browser speech recognition and say “Hey Cipher.”
 - **Plan your work:** Create, edit, complete, and schedule tasks with optional due dates.
@@ -23,7 +23,7 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 
 ## Getting Started
 
-Simple start of backend flask server which is connected with the frontend and authentication. For easy access check the vercel deployment orelse for running the local build follow the steps below.
+Simple start of backend flask server which is connected with the frontend and authentication. For easy access check the vercel deployment or else for running the local build follow the steps below.
 
 ### Requirements
 
