@@ -10,6 +10,31 @@ const EMPTY_STATUS = {
   frame_count: 0,
 };
 
+function getCameraError(error) {
+  const name = error?.name || "Error";
+  const message = error?.message || String(error);
+
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return {
+      title: "Camera permission denied",
+      message: "Allow camera access in your browser's site settings, then retry.",
+    };
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return {
+      title: "Camera already in use by another app",
+      message: "Close apps such as Zoom, Discord, or OBS, then retry.",
+    };
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return {
+      title: "No webcam detected",
+      message: "Connect a webcam to this device and retry.",
+    };
+  }
+  return { title: name, message };
+}
+
 function telemetrySignature(secret, telemetry) {
   const message = [
     telemetry.session_id,
@@ -73,6 +98,14 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
+  const cameraRequestRef = useRef(0);
+  const cameraCancelRef = useRef(null);
+  const cameraAvailableRef = useRef(false);
+  const cameraDisconnectedRef = useRef(false);
+  const endedTrackRef = useRef(null);
+  const endedListenerRef = useRef(null);
+  const mountedRef = useRef(false);
+  const lifecycleVersionRef = useRef(0);
   const runRef = useRef(null);
   const producerRef = useRef(null);
   const samplesRef = useRef([]);
@@ -83,14 +116,25 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
   const heartbeatIntervalRef = useRef(5000);
   const [status, setStatus] = useState(EMPTY_STATUS);
   const [error, setError] = useState("");
+  const [cameraError, setCameraError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [completionSummary, setCompletionSummary] = useState(null);
   const [showCompletionModal, setShowCompletionModal] = useState(false);
 
   const stopCamera = useCallback(() => {
+    cameraCancelRef.current?.();
+    cameraCancelRef.current = null;
+    cameraRequestRef.current += 1;
+    cameraAvailableRef.current = false;
     producerRef.current?.stop();
     producerRef.current = null;
-    streamRef.current?.getTracks().forEach((track) => track.stop());
+    const stream = streamRef.current;
+    if (endedTrackRef.current && endedListenerRef.current) {
+      endedTrackRef.current.removeEventListener("ended", endedListenerRef.current);
+    }
+    endedTrackRef.current = null;
+    endedListenerRef.current = null;
+    stream?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
   }, []);
@@ -160,16 +204,72 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
   }, []);
 
   const startCamera = useCallback(async () => {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
-      audio: false,
-    });
-    streamRef.current = stream;
-    videoRef.current.srcObject = stream;
-    await videoRef.current.play();
+    cameraCancelRef.current?.();
+    const requestId = ++cameraRequestRef.current;
+    let isCancelled = false;
+    const cancelRequest = () => {
+      isCancelled = true;
+    };
+    cameraCancelRef.current = cancelRequest;
+    let stream;
+    setCameraError(null);
+    cameraDisconnectedRef.current = false;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      if (isCancelled || requestId !== cameraRequestRef.current || !mountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        if (cameraCancelRef.current === cancelRequest) cameraCancelRef.current = null;
+        return false;
+      }
+
+      streamRef.current = stream;
+      cameraAvailableRef.current = true;
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        const handleEnded = () => {
+          if (streamRef.current !== stream) return;
+          cameraDisconnectedRef.current = true;
+          samplesRef.current = [];
+          stopCamera();
+          if (mountedRef.current) {
+            setCameraError({
+              title: "Camera disconnected mid-session",
+              message: "Reconnect the webcam to continue, or end the session.",
+            });
+          }
+        };
+        endedTrackRef.current = videoTrack;
+        endedListenerRef.current = handleEnded;
+        videoTrack.addEventListener("ended", handleEnded);
+      }
+      if (!videoRef.current) throw new Error("Camera preview is unavailable.");
+      videoRef.current.srcObject = stream;
+      await videoRef.current.play();
+      if (
+        isCancelled ||
+        requestId !== cameraRequestRef.current ||
+        !cameraAvailableRef.current
+      ) {
+        return false;
+      }
+      if (cameraCancelRef.current === cancelRequest) cameraCancelRef.current = null;
+    } catch (cameraFailure) {
+      if (isCancelled || requestId !== cameraRequestRef.current || !mountedRef.current) {
+        stream?.getTracks().forEach((track) => track.stop());
+        if (cameraCancelRef.current === cancelRequest) cameraCancelRef.current = null;
+        return false;
+      }
+      const mappedError = getCameraError(cameraFailure);
+      stopCamera();
+      if (mountedRef.current) setCameraError(mappedError);
+      return false;
+    }
 
     const captureFrame = async () => {
-      if (!runRef.current) return;
+      if (!runRef.current || !cameraAvailableRef.current) return;
       try {
         const video = videoRef.current;
         const canvas = canvasRef.current;
@@ -186,6 +286,7 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
             body: JSON.stringify({ image: canvas.toDataURL("image/jpeg", 0.65) }),
           }
         );
+        if (!cameraAvailableRef.current || !runRef.current) return;
         if (!response.ok) throw new Error(payload?.detail || "Unable to process camera frame.");
 
         const sampledAt = performance.now();
@@ -223,6 +324,7 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
           await flushTelemetry();
         }
       } catch (captureError) {
+        if (!cameraAvailableRef.current) return;
         setError(captureError.message || "Focus monitoring stopped unexpectedly.");
         stopCamera();
         return;
@@ -231,11 +333,14 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
 
     producerRef.current = new SessionProducer(captureFrame);
     producerRef.current.start();
+    return true;
   }, [flushTelemetry, stopCamera]);
 
   const startSession = async () => {
+    const lifecycleVersion = lifecycleVersionRef.current;
     setBusy(true);
     setError("");
+    setCameraError(null);
     setCompletionSummary(null);
     setShowCompletionModal(false);
     try {
@@ -248,6 +353,10 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       });
       if (!response.ok) throw new Error(payload?.detail || "Unable to start a focus session.");
 
+      if (!mountedRef.current || lifecycleVersion !== lifecycleVersionRef.current) {
+        await apiFetch(`/api/sessions/${payload.session_id}/complete`, { method: "POST" });
+        return;
+      }
       runRef.current = payload;
       samplesRef.current = [];
       sequenceRef.current = 0;
@@ -255,16 +364,32 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       lastFrameSampleAtRef.current = null;
       heartbeatIntervalRef.current = payload.heartbeat_interval_seconds * 1000;
       setStatus(payload);
-      await startCamera();
+      const cameraStarted = await startCamera();
+      if (lifecycleVersion !== lifecycleVersionRef.current) return;
+      if (!cameraStarted && runRef.current) {
+        await apiFetch(`/api/sessions/${runRef.current.session_id}/complete`, { method: "POST" });
+        runRef.current = null;
+      }
     } catch (startError) {
       stopCamera();
-      setError(startError.message || "Unable to start focus monitoring.");
+      if (mountedRef.current) setError(startError.message || "Unable to start focus monitoring.");
       if (runRef.current) {
         await apiFetch(`/api/sessions/${runRef.current.session_id}/complete`, { method: "POST" });
         runRef.current = null;
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const reconnectCamera = async () => {
+    if (!runRef.current || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await startCamera();
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -274,6 +399,31 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       void startSession();
     }
   }, [autoStartTask, taskId]);
+
+  useEffect(() => {
+    const handleDeviceChange = async () => {
+      if (!cameraDisconnectedRef.current || !navigator.mediaDevices?.enumerateDevices) return;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (
+          mountedRef.current &&
+          cameraDisconnectedRef.current &&
+          devices.some((device) => device.kind === "videoinput")
+        ) {
+          cameraDisconnectedRef.current = false;
+          setCameraError(null);
+        }
+      } catch (deviceError) {
+        if (mountedRef.current) {
+          setError(deviceError.message || "Unable to check for reconnected cameras.");
+        }
+      }
+    };
+
+    navigator.mediaDevices?.addEventListener?.("devicechange", handleDeviceChange);
+    return () =>
+      navigator.mediaDevices?.removeEventListener?.("devicechange", handleDeviceChange);
+  }, []);
 
   const completeSession = async () => {
     if (!runRef.current) return;
@@ -323,12 +473,17 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
   };
 
   useEffect(
-    () => () => {
-      stopCamera();
-      const run = runRef.current;
-      if (run?.session_id) {
-        apiFetch(`/api/sessions/${run.session_id}/complete`, { method: "POST" }).catch(() => {});
-      }
+    () => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        lifecycleVersionRef.current += 1;
+        stopCamera();
+        const run = runRef.current;
+        if (run?.session_id) {
+          apiFetch(`/api/sessions/${run.session_id}/complete`, { method: "POST" }).catch(() => {});
+        }
+      };
     },
     [stopCamera]
   );
@@ -372,6 +527,12 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
           Monitoring integrity alert: {status.tamper_reason.replaceAll("_", " ")}.
         </p>
       ) : null}
+      {cameraError ? (
+        <div role="alert" className="mt-3 text-sm text-rose-300">
+          <p className="font-medium">{cameraError.title}</p>
+          <p>{cameraError.message}</p>
+        </div>
+      ) : null}
       {error ? <p role="alert" className="mt-3 text-sm text-rose-300">{error}</p> : null}
 
       <div className="mt-4 flex flex-wrap gap-2">
@@ -380,6 +541,16 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
             {taskId ? "Start Focus on This Task" : "Start Focus Session"}
           </button>
         )}
+        {cameraError && !isLive ? (
+          <button type="button" disabled={busy} onClick={startSession} className={buttonClass}>
+            Retry Camera
+          </button>
+        ) : null}
+        {isLive && !cameraAvailableRef.current ? (
+          <button type="button" disabled={busy} onClick={reconnectCamera} className={buttonClass}>
+            Reconnect Camera
+          </button>
+        ) : null}
         {isLive ? (
           <button type="button" disabled={busy} onClick={completeSession} className={`${buttonClass} border-rose-300/30 text-rose-200`}>
             End Session
