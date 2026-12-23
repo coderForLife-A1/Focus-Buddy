@@ -10,6 +10,28 @@ const EMPTY_STATUS = {
   frame_count: 0,
 };
 
+const STATUS_STYLES = {
+  FOCUSED: "border-emerald-300/50 bg-emerald-400/20 text-emerald-100",
+  DISTRACTED: "border-amber-300/50 bg-amber-400/20 text-amber-100",
+  DROWSY: "border-orange-300/50 bg-orange-400/20 text-orange-100",
+  ABSENT: "border-slate-300/40 bg-slate-500/30 text-slate-100",
+  TAMPERED: "border-rose-300/60 bg-rose-500/30 text-rose-100",
+  CALIBRATING: "border-sky-300/50 bg-sky-400/20 text-sky-100",
+};
+
+function getClassification(status) {
+  if (status.state === "TAMPERED" || status.focus_state === "TAMPERED") return "TAMPERED";
+  if (status.state === "CALIBRATING") return "CALIBRATING";
+  return status.focus_state || "ABSENT";
+}
+
+function formatElapsedTime(milliseconds) {
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const minutes = Math.floor(totalSeconds / 60).toString().padStart(2, "0");
+  const seconds = (totalSeconds % 60).toString().padStart(2, "0");
+  return `${minutes}:${seconds}`;
+}
+
 function getCameraError(error) {
   const name = error?.name || "Error";
   const message = error?.message || String(error);
@@ -114,7 +136,12 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
   const batchStartedAtRef = useRef(null);
   const lastFrameSampleAtRef = useRef(null);
   const heartbeatIntervalRef = useRef(5000);
+  const lastFrameUiUpdateRef = useRef(0);
+  const displayedClassificationRef = useRef("ABSENT");
+  const sessionStartedAtRef = useRef(null);
   const [status, setStatus] = useState(EMPTY_STATUS);
+  const [heartbeatState, setHeartbeatState] = useState("pending");
+  const [elapsedMilliseconds, setElapsedMilliseconds] = useState(0);
   const [error, setError] = useState("");
   const [cameraError, setCameraError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -174,6 +201,7 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       ),
       tamper_flags: [],
     };
+    setHeartbeatState("pending");
     try {
       telemetry.signature = await telemetrySignature(run.hmac_secret, telemetry);
       const { response, payload } = await apiFetch(
@@ -193,11 +221,14 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       }
       sequenceRef.current = telemetry.seq;
       batchStartedAtRef.current = performance.now();
+      displayedClassificationRef.current = getClassification(payload);
       setStatus((previous) => ({
         ...previous,
         ...payload,
       }));
+      setHeartbeatState("success");
     } catch (telemetryError) {
+      setHeartbeatState("failed");
       samplesRef.current.unshift(...batch);
       throw telemetryError;
     }
@@ -310,10 +341,19 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
           : Math.min((sampledAt - previousSampledAt) / 1000, 1);
         lastFrameSampleAtRef.current = sampledAt;
         samplesRef.current.push(sample);
-        setStatus((previous) => ({
-          ...previous,
-          ...payload,
-        }));
+        const classification = getClassification(payload);
+        const classificationChanged = classification !== displayedClassificationRef.current;
+        if (
+          classificationChanged ||
+          sampledAt - lastFrameUiUpdateRef.current >= 350
+        ) {
+          displayedClassificationRef.current = classification;
+          lastFrameUiUpdateRef.current = sampledAt;
+          setStatus((previous) => ({
+            ...previous,
+            ...payload,
+          }));
+        }
         if (payload.state === "TAMPERED") {
           runRef.current = { ...runRef.current, state: "TAMPERED" };
           setError(`Monitoring integrity alert: ${payload.tamper_reason || "tampered session"}.`);
@@ -363,6 +403,11 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       batchStartedAtRef.current = null;
       lastFrameSampleAtRef.current = null;
       heartbeatIntervalRef.current = payload.heartbeat_interval_seconds * 1000;
+      sessionStartedAtRef.current = Date.now();
+      setElapsedMilliseconds(0);
+      setHeartbeatState("pending");
+      displayedClassificationRef.current = getClassification(payload);
+      lastFrameUiUpdateRef.current = performance.now();
       setStatus(payload);
       const cameraStarted = await startCamera();
       if (lifecycleVersion !== lifecycleVersionRef.current) return;
@@ -399,6 +444,18 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       void startSession();
     }
   }, [autoStartTask, taskId]);
+
+  const isLive = Boolean(runRef.current);
+
+  useEffect(() => {
+    if (!isLive || sessionStartedAtRef.current === null) return undefined;
+    const updateElapsedTime = () => {
+      setElapsedMilliseconds(Date.now() - sessionStartedAtRef.current);
+    };
+    updateElapsedTime();
+    const timer = window.setInterval(updateElapsedTime, 350);
+    return () => window.clearInterval(timer);
+  }, [isLive]);
 
   useEffect(() => {
     const handleDeviceChange = async () => {
@@ -488,7 +545,13 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
     [stopCamera]
   );
 
-  const isLive = Boolean(runRef.current);
+  const classification = getClassification(status);
+  const heartbeatStyles = {
+    pending: "bg-amber-300",
+    success: "bg-emerald-400",
+    failed: "bg-rose-400",
+  };
+  const calibrationProgress = Math.min((elapsedMilliseconds / 5000) * 100, 100);
 
   return (
     <section className="mx-auto mt-4 w-full max-w-7xl rounded-3xl border border-white/10 bg-[rgba(255,255,255,0.03)] p-5 text-zinc-100 shadow-[0_8px_40px_rgba(0,0,0,0.45)]">
@@ -505,16 +568,72 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
         </span>
       </div>
 
-      <div className="mt-4 grid gap-4 md:grid-cols-[220px_1fr]">
-        <video
-          ref={videoRef}
-          muted
-          playsInline
-          className={`aspect-video w-full rounded-xl border border-white/10 bg-black object-cover ${isLive ? "" : "hidden"}`}
-          aria-label="Focus monitoring camera preview"
-        />
+      <div className={`mt-4 grid gap-4 ${isLive ? "grid-cols-1" : "md:grid-cols-[220px_1fr]"}`}>
+        <div
+          className={`relative aspect-video w-full overflow-hidden rounded-xl border bg-black ${
+            classification === "TAMPERED"
+              ? "animate-pulse border-rose-500/90 ring-2 ring-rose-500/30"
+              : "border-white/10"
+          } ${isLive ? "" : "hidden"}`}
+        >
+          <video
+            ref={videoRef}
+            muted
+            playsInline
+            className="absolute inset-0 h-full w-full scale-x-[-1] object-cover"
+            aria-label="Focus monitoring camera preview"
+          />
+          <div className="pointer-events-none absolute inset-x-2 top-2 flex items-start justify-between gap-2 sm:inset-x-3 sm:top-3">
+            <div className="min-w-0">
+              <span
+                aria-live="polite"
+                className={`inline-flex max-w-full items-center rounded-full border px-2.5 py-1 text-[10px] font-bold tracking-[0.12em] shadow-lg backdrop-blur-md sm:px-3 sm:text-xs ${
+                  STATUS_STYLES[classification] || STATUS_STYLES.ABSENT
+                }`}
+              >
+                {classification}
+              </span>
+              {classification === "CALIBRATING" ? (
+                <div
+                  className="mt-1.5 h-1 w-20 overflow-hidden rounded-full bg-black/50 sm:w-24"
+                  aria-label="Calibration progress"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(calibrationProgress)}
+                >
+                  <div
+                    className="h-full bg-sky-300 transition-[width] duration-300"
+                    style={{ width: `${calibrationProgress}%` }}
+                  />
+                </div>
+              ) : null}
+            </div>
+            <div className="flex max-w-[72%] flex-wrap items-center justify-end gap-1.5 text-[9px] font-medium text-white sm:gap-2 sm:text-[10px]">
+              <span className="rounded-md border border-white/15 bg-black/60 px-1.5 py-1 font-mono tabular-nums backdrop-blur-md sm:px-2">
+                {formatElapsedTime(elapsedMilliseconds)}
+              </span>
+              <span className="rounded-md border border-white/15 bg-black/60 px-1.5 py-1 font-mono tabular-nums backdrop-blur-md sm:px-2">
+                FOCUS {Number(status.focus_score || 0).toFixed(0)}%
+              </span>
+              {status.ear_average !== null && status.ear_average !== undefined ? (
+                <span className="rounded-md border border-white/15 bg-black/60 px-1.5 py-1 font-mono tabular-nums text-white/75 backdrop-blur-md sm:px-2">
+                  EAR {Number(status.ear_average || 0).toFixed(2)}
+                </span>
+              ) : null}
+              <span
+                className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-black/60 px-1.5 py-1 backdrop-blur-md sm:px-2"
+                aria-label={`Telemetry heartbeat ${heartbeatState}`}
+                title={`Telemetry heartbeat ${heartbeatState}`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${heartbeatStyles[heartbeatState]}`} />
+                <span className="hidden sm:inline">SYNC</span>
+              </span>
+            </div>
+          </div>
+        </div>
         <canvas ref={canvasRef} className="hidden" />
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className={`grid grid-cols-2 gap-3 sm:grid-cols-4 ${isLive ? "hidden" : ""}`}>
           <Metric label="Focus score" value={`${Number(status.focus_score || 0).toFixed(1)}%`} />
           <Metric label="Average EAR" value={Number(status.ear_average || 0).toFixed(3)} />
           <Metric label="Distractions" value={status.distraction_count || 0} />
