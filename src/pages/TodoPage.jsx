@@ -1,11 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useNavigate } from "react-router-dom";
 import { apiFetch } from "../lib/api";
+import {
+  BTN_DESTRUCTIVE,
+  BTN_PRIMARY,
+  BTN_SECONDARY,
+  GLASS_PANEL,
+  INPUT_CLASS,
+  PAGE_SHELL_CLASS,
+  PAGE_SHELL_STYLE,
+  SEMANTIC_STATUS_STYLES,
+} from "../lib/uiTheme";
+import { EmptyStateCard, ErrorBanner, InlineSpinner, SkeletonGrid } from "../components/UiFeedback";
 import useDocumentTitleScramble from "../hooks/useDocumentTitleScramble";
-
-const GLASS_PANEL =
-  "rounded-3xl border border-white/10 bg-[rgba(255,255,255,0.03)] backdrop-blur-xl shadow-[0_8px_40px_rgba(0,0,0,0.45)]";
 
 const panelStaggerVariants = {
   hidden: {},
@@ -35,12 +43,15 @@ export default function TodoPage() {
   const navigate = useNavigate();
 
   const [tasks, setTasks] = useState([]);
-  const [status, setStatus] = useState("Loading tasks...");
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
   const [titleInput, setTitleInput] = useState("");
   const [dueDateInput, setDueDateInput] = useState("");
   const [priorityInput, setPriorityInput] = useState("medium");
   const [estimatedMinutesInput, setEstimatedMinutesInput] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const titleInputRef = useRef(null);
 
   const counts = useMemo(() => {
     const total = tasks.length;
@@ -49,18 +60,22 @@ export default function TodoPage() {
   }, [tasks]);
 
   async function loadTasks() {
-    setStatus("Loading tasks...");
-    const { response, payload } = await apiFetch("/api/tasks", { method: "GET" });
-    if (!response.ok) {
-      throw new Error(payload?.error || payload?.detail || "Failed to load tasks");
+    setIsLoading(true);
+    setError("");
+    try {
+      const { response, payload } = await apiFetch("/api/tasks", { method: "GET" });
+      if (!response.ok) {
+        throw new Error(payload?.error || payload?.detail || "Failed to load tasks");
+      }
+      setTasks(Array.isArray(payload?.tasks) ? payload.tasks : []);
+    } finally {
+      setIsLoading(false);
     }
-    setTasks(Array.isArray(payload?.tasks) ? payload.tasks : []);
-    setStatus("Tasks loaded.");
   }
 
   useEffect(() => {
-    loadTasks().catch((error) => {
-      setStatus(error.message || "Failed to load tasks");
+    loadTasks().catch((err) => {
+      setError(err.message || "Failed to load tasks");
     });
   }, []);
 
@@ -91,8 +106,9 @@ export default function TodoPage() {
       setDueDateInput("");
       setPriorityInput("medium");
       setEstimatedMinutesInput("");
-    } catch (error) {
-      setStatus(error.message || "Failed to add task");
+      setStatus("Task added.");
+    } catch (err) {
+      setError(err.message || "Failed to add task");
     } finally {
       setIsSubmitting(false);
     }
@@ -110,8 +126,8 @@ export default function TodoPage() {
       }
 
       await loadTasks();
-    } catch (error) {
-      setStatus(error.message || "Failed to update task");
+    } catch (err) {
+      setError(err.message || "Failed to update task");
     }
   }
 
@@ -123,7 +139,7 @@ export default function TodoPage() {
 
     const title = next.trim();
     if (!title) {
-      setStatus("Task title cannot be empty.");
+      setError("Task title cannot be empty.");
       return;
     }
 
@@ -138,8 +154,9 @@ export default function TodoPage() {
       }
 
       await loadTasks();
-    } catch (error) {
-      setStatus(error.message || "Failed to edit task");
+      setStatus("Task updated.");
+    } catch (err) {
+      setError(err.message || "Failed to edit task");
     }
   }
 
@@ -150,20 +167,14 @@ export default function TodoPage() {
         throw new Error(payload?.error || payload?.detail || "Failed to delete task");
       }
       await loadTasks();
-    } catch (error) {
-      setStatus(error.message || "Failed to delete task");
+      setStatus("Task deleted.");
+    } catch (err) {
+      setError(err.message || "Failed to delete task");
     }
   }
 
   return (
-    <section
-      className="min-h-screen px-4 pb-10 pt-4 text-zinc-100 md:px-8"
-      style={{
-        backgroundColor: "#0a0a0c",
-        backgroundImage:
-          "radial-gradient(circle at 20% 10%, rgba(0,255,255,0.08), transparent 35%), radial-gradient(circle at 80% 25%, rgba(255,255,255,0.06), transparent 30%), radial-gradient(circle at 50% 90%, rgba(0,255,255,0.06), transparent 35%)",
-      }}
-    >
+    <section className={PAGE_SHELL_CLASS} style={PAGE_SHELL_STYLE}>
       <motion.div className="mx-auto grid w-full max-w-7xl gap-4 md:grid-cols-12" variants={panelStaggerVariants} initial="hidden" animate="visible">
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5 md:col-span-4`}>
           <h1 className="text-lg font-semibold tracking-wide text-cyan-100">To-Do Manager</h1>
@@ -173,10 +184,11 @@ export default function TodoPage() {
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => loadTasks().catch((error) => setStatus(error.message || "Failed to load tasks"))}
-                className="rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-zinc-200 hover:bg-white/10"
+                disabled={isLoading}
+                onClick={() => loadTasks().catch((err) => setError(err.message || "Failed to load tasks"))}
+                className={BTN_SECONDARY}
               >
-                Refresh
+                {isLoading ? "Refreshing..." : "Refresh"}
               </button>
             </div>
           </div>
@@ -198,23 +210,25 @@ export default function TodoPage() {
         </motion.div>
 
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5 md:col-span-8`}>
-          <div className="flex flex-col gap-2 md:flex-row">
+          <div className="flex flex-wrap gap-2">
             <input
+              ref={titleInputRef}
               value={titleInput}
               onChange={(e) => setTitleInput(e.target.value)}
               placeholder="Add a task..."
-              className="h-11 flex-1 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100 placeholder:text-zinc-500"
+              className={`${INPUT_CLASS} min-w-[200px] flex-1`}
             />
             <input
               value={dueDateInput}
               onChange={(e) => setDueDateInput(e.target.value)}
               type="date"
-              className="h-11 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+              aria-label="Due date"
+              className={INPUT_CLASS}
             />
             <select
               value={priorityInput}
               onChange={(e) => setPriorityInput(e.target.value)}
-              className="h-11 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+              className={INPUT_CLASS}
               aria-label="Task priority"
             >
               <option value="low">Low priority</option>
@@ -228,71 +242,93 @@ export default function TodoPage() {
               min="1"
               placeholder="Minutes"
               aria-label="Estimated minutes"
-              className="h-11 w-28 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100 placeholder:text-zinc-500"
+              className={`${INPUT_CLASS} w-28`}
             />
             <button
               type="button"
               disabled={isSubmitting}
               onClick={addTodo}
-              className="h-11 rounded-xl border border-cyan-300/40 bg-cyan-300/10 px-4 text-sm font-medium text-cyan-100 hover:bg-cyan-300/20 disabled:opacity-60"
+              className={`${BTN_PRIMARY} h-11`}
             >
-              Add Task
+              {isSubmitting ? "Adding..." : "Add Task"}
             </button>
           </div>
 
-          <p className="mt-3 text-xs text-zinc-400">{status}</p>
+          <ErrorBanner message={error} onDismiss={() => setError("")} className="mt-3" />
+
+          {status && !error ? (
+            <p className="mt-3 text-xs text-zinc-400" role="status">{status}</p>
+          ) : null}
 
           <div className="mt-4 space-y-2">
-            {tasks.length === 0 ? (
-              <div className="rounded-xl border border-white/10 bg-white/5 px-4 py-4 text-sm text-zinc-400">
-                No tasks found.
+            {isLoading ? (
+              <div className="space-y-3">
+                <InlineSpinner label="Loading tasks..." />
+                <SkeletonGrid count={3} columns="grid-cols-1" />
               </div>
+            ) : tasks.length === 0 ? (
+              <EmptyStateCard
+                title="No tasks yet"
+                description="Create your first task to start tracking focus sessions against concrete goals."
+                actionLabel="Create First Task"
+                onAction={() => titleInputRef.current?.focus()}
+              />
             ) : (
-              tasks.map((task) => (
-                <div
-                  key={String(task.id)}
-                  className="flex flex-col gap-2 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 md:flex-row md:items-center"
-                >
-                  <label className="flex items-center gap-3 md:flex-1">
-                    <input
-                      type="checkbox"
-                      checked={task.status === "completed"}
-                      onChange={() => toggleDone(task)}
-                      className="h-4 w-4 accent-cyan-300"
-                    />
-                    <span className={task.status === "completed" ? "text-zinc-500 line-through" : "text-zinc-100"}>{task.title}</span>
-                  </label>
+              tasks.map((task) => {
+                const isDone = task.status === "completed";
+                return (
+                  <div
+                    key={String(task.id)}
+                    className="flex flex-col gap-2 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 md:flex-row md:items-center"
+                  >
+                    <label className="flex min-w-0 items-center gap-3 md:flex-1">
+                      <input
+                        type="checkbox"
+                        checked={isDone}
+                        onChange={() => toggleDone(task)}
+                        className="h-4 w-4 shrink-0 accent-cyan-300"
+                      />
+                      <span className={`truncate ${isDone ? "text-zinc-500 line-through" : "text-zinc-100"}`}>
+                        {task.title}
+                      </span>
+                    </label>
 
-                  <div className="text-xs text-zinc-400">
-                    {task.due_date ? `Due ${task.due_date}` : "No due date"} · {task.priority} priority
-                    {task.estimated_minutes ? ` · ${task.estimated_minutes} min` : ""}
-                  </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                      <span className={`rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-wider ${isDone ? SEMANTIC_STATUS_STYLES.success : SEMANTIC_STATUS_STYLES.info}`}>
+                        {isDone ? "Done" : "Open"}
+                      </span>
+                      <span>
+                        {task.due_date ? `Due ${task.due_date}` : "No due date"} · {task.priority} priority
+                        {task.estimated_minutes ? ` · ${task.estimated_minutes} min` : ""}
+                      </span>
+                    </div>
 
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => navigate("/dashboard", { state: { focusTaskId: task.id } })}
-                      className="rounded-lg border border-cyan-300/30 bg-cyan-300/10 px-3 py-1 text-xs text-cyan-100 hover:bg-cyan-300/20"
-                    >
-                      Start Focus on This Task
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => editTask(task)}
-                      className="rounded-lg border border-white/20 bg-white/5 px-3 py-1 text-xs text-zinc-200 hover:bg-white/10"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => removeTask(task)}
-                      className="rounded-lg border border-white/20 bg-white/5 px-3 py-1 text-xs text-zinc-200 hover:bg-white/10"
-                    >
-                      Delete
-                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate("/dashboard", { state: { focusTaskId: task.id } })}
+                        className={`${BTN_PRIMARY} px-3 py-1.5 text-xs`}
+                      >
+                        Start Focus
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => editTask(task)}
+                        className={`${BTN_SECONDARY} px-3 py-1.5 text-xs`}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeTask(task)}
+                        className={`${BTN_DESTRUCTIVE} px-3 py-1.5 text-xs`}
+                      >
+                        Delete
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </motion.div>

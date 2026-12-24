@@ -1,5 +1,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { apiFetch } from "../lib/api";
+import { BTN_DESTRUCTIVE, BTN_PRIMARY, GLASS_PANEL, SEMANTIC_STATUS_STYLES } from "../lib/uiTheme";
+import { ErrorBanner } from "./UiFeedback";
 
 const EMPTY_STATUS = {
   state: "IDLE",
@@ -11,12 +13,12 @@ const EMPTY_STATUS = {
 };
 
 const STATUS_STYLES = {
-  FOCUSED: "border-emerald-300/50 bg-emerald-400/20 text-emerald-100",
-  DISTRACTED: "border-amber-300/50 bg-amber-400/20 text-amber-100",
-  DROWSY: "border-orange-300/50 bg-orange-400/20 text-orange-100",
-  ABSENT: "border-slate-300/40 bg-slate-500/30 text-slate-100",
-  TAMPERED: "border-rose-300/60 bg-rose-500/30 text-rose-100",
-  CALIBRATING: "border-sky-300/50 bg-sky-400/20 text-sky-100",
+  FOCUSED: SEMANTIC_STATUS_STYLES.FOCUSED,
+  DISTRACTED: SEMANTIC_STATUS_STYLES.DISTRACTED,
+  DROWSY: SEMANTIC_STATUS_STYLES.DROWSY,
+  ABSENT: SEMANTIC_STATUS_STYLES.ABSENT,
+  TAMPERED: SEMANTIC_STATUS_STYLES.TAMPERED,
+  CALIBRATING: SEMANTIC_STATUS_STYLES.CALIBRATING,
 };
 
 function getClassification(status) {
@@ -581,8 +583,17 @@ const FocusSessionMonitor = forwardRef(function FocusSessionMonitor(
   };
   const calibrationProgress = Math.min((elapsedMilliseconds / 5000) * 100, 100);
 
+  const stateBadgeStyle =
+    status.state === "ACTIVE"
+      ? SEMANTIC_STATUS_STYLES.FOCUSED
+      : status.state === "CALIBRATING"
+        ? SEMANTIC_STATUS_STYLES.CALIBRATING
+        : status.state === "TAMPERED"
+          ? SEMANTIC_STATUS_STYLES.TAMPERED
+          : SEMANTIC_STATUS_STYLES.ABSENT;
+
   return (
-    <section className="mx-auto mt-4 w-full max-w-7xl rounded-3xl border border-white/10 bg-[rgba(255,255,255,0.03)] p-5 text-zinc-100 shadow-[0_8px_40px_rgba(0,0,0,0.45)]">
+    <section className={`mx-auto mt-4 w-full max-w-7xl ${GLASS_PANEL} p-5 text-zinc-100`}>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <p className="text-xs uppercase tracking-[0.2em] text-cyan-300/80">CV focus monitor</p>
@@ -591,7 +602,7 @@ const FocusSessionMonitor = forwardRef(function FocusSessionMonitor(
             Camera frames are processed locally by the FocusBuddy CV service; only signed metrics are stored.
           </p>
         </div>
-        <span className="rounded-full border border-cyan-300/30 bg-cyan-300/10 px-3 py-1 text-xs uppercase tracking-wider text-cyan-100">
+        <span className={`rounded-full border px-3 py-1 text-xs font-medium uppercase tracking-wider ${stateBadgeStyle}`}>
           {status.state}
         </span>
       </div>
@@ -670,36 +681,44 @@ const FocusSessionMonitor = forwardRef(function FocusSessionMonitor(
       </div>
 
       {status.tamper_reason ? (
-        <p role="alert" className="mt-3 text-sm text-rose-300">
-          Monitoring integrity alert: {status.tamper_reason.replaceAll("_", " ")}.
-        </p>
+        <ErrorBanner
+          className="mt-3"
+          message={`Monitoring integrity alert: ${status.tamper_reason.replaceAll("_", " ")}.`}
+        />
       ) : null}
       {cameraError ? (
-        <div role="alert" className="mt-3 text-sm text-rose-300">
-          <p className="font-medium">{cameraError.title}</p>
-          <p>{cameraError.message}</p>
-        </div>
+        <ErrorBanner
+          className="mt-3"
+          message={`${cameraError.title}: ${cameraError.message}`}
+          onDismiss={() => setCameraError(null)}
+        />
       ) : null}
-      {error ? <p role="alert" className="mt-3 text-sm text-rose-300">{error}</p> : null}
+      {error ? (
+        <ErrorBanner
+          className="mt-3"
+          message={error}
+          onDismiss={() => setError("")}
+        />
+      ) : null}
 
       <div className="mt-4 flex flex-wrap gap-2">
         {!isLive && (
-          <button type="button" disabled={busy} onClick={startSession} className={buttonClass}>
+          <button type="button" disabled={busy} onClick={startSession} className={BTN_PRIMARY}>
             {taskId ? "Start Focus on This Task" : "Start Focus Session"}
           </button>
         )}
         {cameraError && !isLive ? (
-          <button type="button" disabled={busy} onClick={startSession} className={buttonClass}>
+          <button type="button" disabled={busy} onClick={startSession} className={BTN_PRIMARY}>
             Retry Camera
           </button>
         ) : null}
         {isLive && !cameraAvailableRef.current ? (
-          <button type="button" disabled={busy} onClick={reconnectCamera} className={buttonClass}>
+          <button type="button" disabled={busy} onClick={reconnectCamera} className={BTN_PRIMARY}>
             Reconnect Camera
           </button>
         ) : null}
         {isLive ? (
-          <button type="button" disabled={busy} onClick={completeSession} className={`${buttonClass} border-rose-300/30 text-rose-200`}>
+          <button type="button" disabled={busy} onClick={completeSession} className={BTN_DESTRUCTIVE}>
             End Session
           </button>
         ) : null}

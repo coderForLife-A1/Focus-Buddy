@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { apiFetch } from "../lib/api";
 import {
   HELP_CHEAT_SHEET,
@@ -9,13 +9,18 @@ import {
   formatNetworkError,
   parseCipherCommand,
 } from "../lib/cipherCommands";
+import {
+  BTN_PRIMARY,
+  BTN_SECONDARY,
+  GLASS_PANEL,
+  PAGE_SHELL_STYLE,
+  SEMANTIC_STATUS_STYLES,
+} from "../lib/uiTheme";
 import CommandBar from "./CommandBar";
 import FocusSessionMonitor from "./FocusSessionMonitor";
 import TextScramble from "./TextScramble";
+import { EmptyStateCard, ErrorBanner, SkeletonGrid } from "./UiFeedback";
 import useDocumentTitleScramble from "../hooks/useDocumentTitleScramble";
-
-const GLASS_PANEL =
-  "rounded-3xl border border-white/10 bg-[rgba(255,255,255,0.03)] backdrop-blur-xl shadow-[0_8px_40px_rgba(0,0,0,0.45)]";
 
 const panelStaggerVariants = {
   hidden: {},
@@ -107,23 +112,23 @@ const LOG_ENTRY_STYLES = {
     label: "CMD",
   },
   success: {
-    container: "border-emerald-400/35 bg-emerald-500/10 text-emerald-200",
+    container: SEMANTIC_STATUS_STYLES.success,
     badge: "text-emerald-300",
     label: "OK",
   },
   warning: {
-    container: "border-amber-400/40 bg-amber-500/10 text-amber-200",
+    container: SEMANTIC_STATUS_STYLES.warning,
     badge: "text-amber-300",
     label: "WARN",
   },
   error: {
-    container: "border-rose-400/40 bg-rose-500/10 text-rose-200",
+    container: SEMANTIC_STATUS_STYLES.error,
     badge: "text-rose-300",
     label: "ERR",
   },
   info: {
-    container: "border-white/10 bg-white/5 text-zinc-300",
-    badge: "text-zinc-400",
+    container: SEMANTIC_STATUS_STYLES.info,
+    badge: "text-sky-300",
     label: "INFO",
   },
 };
@@ -131,9 +136,13 @@ const LOG_ENTRY_STYLES = {
 export default function Dashboard() {
   useDocumentTitleScramble("Focus Buddy | Cipher Dashboard");
   const location = useLocation();
+  const navigate = useNavigate();
 
   const [tasks, setTasks] = useState([]);
+  const [isTasksLoading, setIsTasksLoading] = useState(true);
+  const [tasksError, setTasksError] = useState("");
   const [overview, setOverview] = useState(null);
+  const [isOverviewLoading, setIsOverviewLoading] = useState(true);
   const [overviewError, setOverviewError] = useState("");
   const [feed, setFeed] = useState([]);
   const [command, setCommand] = useState("");
@@ -257,6 +266,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     let active = true;
+    setIsOverviewLoading(true);
 
     apiFetch("/api/analytics/overview", { method: "GET" })
       .then(({ response, payload }) => {
@@ -270,6 +280,9 @@ export default function Dashboard() {
       })
       .catch((error) => {
         if (active) setOverviewError(error.message || "Failed to load analytics");
+      })
+      .finally(() => {
+        if (active) setIsOverviewLoading(false);
       });
 
     return () => {
@@ -278,7 +291,9 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
+    let active = true;
     const loadTasks = async () => {
+      setIsTasksLoading(true);
       try {
         const { response, payload } = await apiFetch("/api/tasks", {
           method: "GET",
@@ -288,21 +303,23 @@ export default function Dashboard() {
           throw new Error(payload?.error || "Failed to load tasks");
         }
 
-        setTasks(parseFallbackTasks(payload));
+        if (active) {
+          setTasks(parseFallbackTasks(payload));
+          setTasksError("");
+        }
       } catch (err) {
-        setFeed((prevFeed) => [
-          {
-            id: crypto.randomUUID(),
-            role: "cipher",
-            text: `Task sync failed: ${err.message}`,
-            ts: new Date().toISOString(),
-          },
-          ...prevFeed,
-        ]);
+        if (active) {
+          setTasksError(err.message || "Failed to load tasks");
+        }
+      } finally {
+        if (active) setIsTasksLoading(false);
       }
     };
 
     loadTasks();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -799,11 +816,7 @@ export default function Dashboard() {
   return (
     <div
       className="min-h-screen w-full px-4 pb-28 pt-6 text-zinc-100 md:px-8"
-      style={{
-        backgroundColor: "#0a0a0c",
-        backgroundImage:
-          "radial-gradient(circle at 20% 10%, rgba(0,255,255,0.08), transparent 35%), radial-gradient(circle at 80% 25%, rgba(255,255,255,0.06), transparent 30%), radial-gradient(circle at 50% 90%, rgba(0,255,255,0.06), transparent 35%)",
-      }}
+      style={PAGE_SHELL_STYLE}
     >
       <motion.div
         className="mx-auto grid w-full max-w-7xl grid-cols-1 gap-4 md:grid-cols-12"
@@ -825,10 +838,18 @@ export default function Dashboard() {
               </p>
             </div>
             {overviewError ? (
-              <p role="status" className="text-sm text-rose-300">{overviewError}</p>
+              <ErrorBanner
+                message={overviewError}
+                onDismiss={() => setOverviewError("")}
+                className="w-full sm:w-auto"
+              />
             ) : null}
           </div>
-          {overview ? (
+          {isOverviewLoading ? (
+            <div className="mt-4">
+              <SkeletonGrid count={5} columns="sm:grid-cols-2 lg:grid-cols-5" />
+            </div>
+          ) : overview ? (
             <>
               <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                 {[
@@ -885,7 +906,13 @@ export default function Dashboard() {
               </div>
             </>
           ) : overviewError ? null : (
-            <p className="mt-4 text-sm text-zinc-400">Loading analytics...</p>
+            <EmptyStateCard
+              className="mt-4"
+              title="No focus analytics yet"
+              description="Complete a focus session to unlock your focus score, streak, and 7-day trend."
+              actionLabel="Start Focus Session"
+              onAction={() => focusMonitorRef.current?.startSession?.()}
+            />
           )}
         </motion.section>
 
@@ -893,11 +920,19 @@ export default function Dashboard() {
           <h2 className="mb-3 text-sm uppercase tracking-[0.22em] text-cyan-200/80">
             <TextScramble text="LOCAL TASKS" />
           </h2>
+          {tasksError ? (
+            <ErrorBanner message={tasksError} onDismiss={() => setTasksError("")} className="mb-3" />
+          ) : null}
           <div className="space-y-2 overflow-y-auto pr-1" style={{ maxHeight: "68vh" }}>
-            {tasks.length === 0 ? (
-              <p className="text-sm text-zinc-400">
-                <TextScramble text="No tasks loaded." />
-              </p>
+            {isTasksLoading ? (
+              <SkeletonGrid count={3} columns="grid-cols-1" />
+            ) : tasks.length === 0 ? (
+              <EmptyStateCard
+                title="No tasks yet"
+                description="Create your first task to organize focus sprints."
+                actionLabel="Create First Task"
+                onAction={() => navigate("/todo")}
+              />
             ) : (
               tasks.map((task) => (
                 <div
@@ -964,7 +999,7 @@ export default function Dashboard() {
               <button
                 type="button"
                 onClick={() => setIsRunning((prev) => !prev)}
-                className="rounded-xl border border-cyan-300/40 bg-cyan-300/10 px-4 py-2 text-sm font-medium text-cyan-100 hover:bg-cyan-300/20"
+                className={BTN_PRIMARY}
               >
                 <TextScramble text={isRunning ? "PAUSE" : "START"} />
               </button>
@@ -974,7 +1009,7 @@ export default function Dashboard() {
                   setIsRunning(false);
                   setRemainingSeconds(durationMinutes * 60);
                 }}
-                className="rounded-xl border border-white/20 bg-white/5 px-4 py-2 text-sm font-medium text-zinc-200 hover:bg-white/10"
+                className={BTN_SECONDARY}
               >
                 <TextScramble text="RESET" />
               </button>

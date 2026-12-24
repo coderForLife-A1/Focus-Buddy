@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { apiFetch } from "../lib/api";
+import {
+  BTN_DESTRUCTIVE,
+  BTN_PRIMARY,
+  BTN_SECONDARY,
+  GLASS_PANEL,
+  INPUT_CLASS,
+  PAGE_SHELL_CLASS,
+  PAGE_SHELL_STYLE,
+} from "../lib/uiTheme";
+import { ErrorBanner, InlineSpinner } from "../components/UiFeedback";
 import useDocumentTitleScramble from "../hooks/useDocumentTitleScramble";
-
-const GLASS_PANEL =
-  "rounded-3xl border border-white/10 bg-[rgba(255,255,255,0.03)] backdrop-blur-xl shadow-[0_8px_40px_rgba(0,0,0,0.45)]";
 
 const panelStaggerVariants = {
   hidden: {},
@@ -54,7 +61,9 @@ export default function CalendarPage() {
   const [tasks, setTasks] = useState([]);
   const [events, setEvents] = useState([]);
   const [holidays, setHolidays] = useState([]);
-  const [status, setStatus] = useState("Loading calendar data...");
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
   const [holidayCache, setHolidayCache] = useState({});
   const [eventTitle, setEventTitle] = useState("");
   const [eventStart, setEventStart] = useState(`${toDateKey(new Date())}T10:00`);
@@ -175,6 +184,8 @@ export default function CalendarPage() {
 
   async function refreshCalendar() {
     const year = monthDate.getFullYear();
+    setIsLoading(true);
+    setError("");
     setStatus("Loading tasks, focus blocks, and holidays...");
     try {
       await loadCalendarData();
@@ -184,11 +195,14 @@ export default function CalendarPage() {
       } catch (holidayError) {
         setStatus(`Tasks and focus blocks loaded. ${holidayError.message || "Holiday data is unavailable."}`);
       }
-    } catch (error) {
-      setStatus(error.message || "Could not load calendar data.");
+    } catch (err) {
+      setError(err.message || "Could not load calendar data.");
+      setStatus("");
       setHolidays([]);
       setTasks([]);
       setEvents([]);
+    } finally {
+      setIsLoading(false);
     }
   }
 
@@ -221,10 +235,11 @@ export default function CalendarPage() {
       }
       setEventTitle("");
       setLinkedTaskId("");
+      setError("");
       await loadCalendarData();
       setStatus("Focus block scheduled.");
-    } catch (error) {
-      setStatus(error.message || "Failed to schedule focus block");
+    } catch (err) {
+      setError(err.message || "Failed to schedule focus block");
     } finally {
       setIsSavingEvent(false);
     }
@@ -240,10 +255,11 @@ export default function CalendarPage() {
       if (!response.ok) {
         throw new Error(payload?.error || payload?.detail || "Failed to update focus block");
       }
+      setError("");
       await loadCalendarData();
       setStatus("Focus block updated.");
-    } catch (error) {
-      setStatus(error.message || "Failed to update focus block");
+    } catch (err) {
+      setError(err.message || "Failed to update focus block");
     }
   }
 
@@ -255,22 +271,16 @@ export default function CalendarPage() {
       if (!response.ok) {
         throw new Error(payload?.error || payload?.detail || "Failed to delete focus block");
       }
+      setError("");
       await loadCalendarData();
       setStatus("Focus block deleted.");
-    } catch (error) {
-      setStatus(error.message || "Failed to delete focus block");
+    } catch (err) {
+      setError(err.message || "Failed to delete focus block");
     }
   }
 
   return (
-    <section
-      className="min-h-screen px-4 pb-10 pt-4 text-zinc-100 md:px-8"
-      style={{
-        backgroundColor: "#0a0a0c",
-        backgroundImage:
-          "radial-gradient(circle at 20% 10%, rgba(0,255,255,0.08), transparent 35%), radial-gradient(circle at 80% 25%, rgba(255,255,255,0.06), transparent 30%), radial-gradient(circle at 50% 90%, rgba(0,255,255,0.06), transparent 35%)",
-      }}
-    >
+    <section className={PAGE_SHELL_CLASS} style={PAGE_SHELL_STYLE}>
       <motion.div className="mx-auto grid max-w-7xl gap-4" variants={panelStaggerVariants} initial="hidden" animate="visible">
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5`}>
           <h1 className="text-xl font-semibold text-cyan-100">Task Calendar</h1>
@@ -280,7 +290,7 @@ export default function CalendarPage() {
             <button
               type="button"
               onClick={() => setMonthDate(new Date(monthDate.getFullYear(), monthDate.getMonth() - 1, 1))}
-              className="rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-sm text-zinc-200 hover:bg-white/10"
+              className={BTN_SECONDARY}
             >
               Prev
             </button>
@@ -290,7 +300,7 @@ export default function CalendarPage() {
             <button
               type="button"
               onClick={() => setMonthDate(new Date(monthDate.getFullYear(), monthDate.getMonth() + 1, 1))}
-              className="rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-sm text-zinc-200 hover:bg-white/10"
+              className={BTN_SECONDARY}
             >
               Next
             </button>
@@ -301,23 +311,32 @@ export default function CalendarPage() {
                 setSelectedDateKey(toDateKey(now));
                 setMonthDate(new Date(now.getFullYear(), now.getMonth(), 1));
               }}
-              className="rounded-xl border border-cyan-300/40 bg-cyan-300/10 px-3 py-2 text-sm text-cyan-100 hover:bg-cyan-300/20"
+              className={BTN_PRIMARY}
             >
               Today
             </button>
             <button
               type="button"
+              disabled={isLoading}
               onClick={() => {
                 setHolidayCache({});
                 refreshCalendar();
               }}
-              className="rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-sm text-zinc-200 hover:bg-white/10"
+              className={BTN_SECONDARY}
             >
-              Refresh
+              {isLoading ? "Refreshing..." : "Refresh"}
             </button>
           </div>
 
-          <p className="mt-3 text-xs text-zinc-400">{status}</p>
+          <ErrorBanner message={error} onDismiss={() => setError("")} className="mt-3" />
+
+          {isLoading ? (
+            <div className="mt-3">
+              <InlineSpinner label="Loading calendar data..." />
+            </div>
+          ) : status ? (
+            <p className="mt-3 text-xs text-zinc-400">{status}</p>
+          ) : null}
         </motion.div>
 
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5`}>
@@ -384,7 +403,7 @@ export default function CalendarPage() {
               onChange={(event) => setEventTitle(event.target.value)}
               placeholder="Focus block title"
               required
-              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100 placeholder:text-zinc-500 lg:col-span-2"
+              className={`${INPUT_CLASS} lg:col-span-2`}
             />
             <input
               type="datetime-local"
@@ -392,7 +411,7 @@ export default function CalendarPage() {
               onChange={(event) => setEventStart(event.target.value)}
               required
               aria-label="Focus block start"
-              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+              className={INPUT_CLASS}
             />
             <input
               type="datetime-local"
@@ -400,13 +419,13 @@ export default function CalendarPage() {
               onChange={(event) => setEventEnd(event.target.value)}
               required
               aria-label="Focus block end"
-              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+              className={INPUT_CLASS}
             />
             <select
               value={linkedTaskId}
               onChange={(event) => setLinkedTaskId(event.target.value)}
               aria-label="Link task"
-              className="h-10 rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-zinc-100"
+              className={INPUT_CLASS}
             >
               <option value="">No linked task</option>
               {tasks.map((task) => (
@@ -416,9 +435,9 @@ export default function CalendarPage() {
             <button
               type="submit"
               disabled={isSavingEvent}
-              className="h-10 rounded-xl border border-cyan-300/40 bg-cyan-300/10 px-4 text-sm text-cyan-100 hover:bg-cyan-300/20 disabled:opacity-60 sm:col-span-2 lg:col-span-1"
+              className={`${BTN_PRIMARY} h-11 sm:col-span-2 lg:col-span-1`}
             >
-              Schedule Block
+              {isSavingEvent ? "Saving..." : "Schedule Block"}
             </button>
           </form>
 
@@ -441,14 +460,14 @@ export default function CalendarPage() {
                     <button
                       type="button"
                       onClick={() => toggleEventStatus(event)}
-                      className="rounded-lg border border-white/20 bg-white/5 px-3 py-1 text-xs text-zinc-200 hover:bg-white/10"
+                      className={`${BTN_SECONDARY} px-3 py-1 text-xs`}
                     >
                       {event.status === "completed" ? "Reopen" : "Complete"}
                     </button>
                     <button
                       type="button"
                       onClick={() => deleteEvent(event)}
-                      className="rounded-lg border border-rose-300/30 bg-rose-300/5 px-3 py-1 text-xs text-rose-200 hover:bg-rose-300/10"
+                      className={`${BTN_DESTRUCTIVE} px-3 py-1 text-xs`}
                     >
                       Delete
                     </button>

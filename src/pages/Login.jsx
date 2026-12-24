@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { apiFetch } from "../lib/api";
+import { GLASS_PANEL, PAGE_SHELL_STYLE, SEMANTIC_STATUS_STYLES } from "../lib/uiTheme";
 
 export default function LoginPage() {
   const navigate = useNavigate();
@@ -132,10 +133,13 @@ export default function LoginPage() {
 
   return (
     <main
-      className="flex min-h-screen items-center justify-center bg-[#0a0a0c] px-6 text-zinc-100"
-      style={{ fontFamily: "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, Monaco, monospace" }}
+      className="flex min-h-screen items-center justify-center px-6 text-zinc-100"
+      style={{
+        ...PAGE_SHELL_STYLE,
+        fontFamily: "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, Monaco, monospace",
+      }}
     >
-      <div className="w-full max-w-md rounded-2xl border border-white/10 bg-white/5 p-8 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
+      <div className={`w-full max-w-md ${GLASS_PANEL} p-8`}>
         <div className="text-2xl text-cyan-400">&gt;_</div>
         <h1 id="auth-heading" className="mt-3 font-mono text-3xl text-cyan-300">
           {mode === "register" ? "Create account" : "Sign in"}
@@ -280,7 +284,7 @@ export default function LoginPage() {
 
           <div aria-live="polite">
             {error ? (
-              <p id="auth-error" role="alert" className="rounded-lg border border-rose-400/30 bg-rose-400/10 px-3 py-2 text-sm text-rose-300">
+              <p id="auth-error" role="alert" className={`rounded-xl border px-3 py-2 text-sm ${SEMANTIC_STATUS_STYLES.error}`}>
                 {error}
               </p>
             ) : null}

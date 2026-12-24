@@ -1,4 +1,5 @@
 import { motion } from "framer-motion";
+import { SEMANTIC_STATUS_STYLES } from "../lib/uiTheme";
 import TextScramble from "./TextScramble";
 
 const commandBarVariants = {
@@ -15,10 +16,10 @@ const commandBarVariants = {
 };
 
 const FEEDBACK_STYLES = {
-    success: "border-emerald-400/35 bg-emerald-500/10 text-emerald-200",
-    warning: "border-amber-400/40 bg-amber-500/10 text-amber-200",
-    error: "border-rose-400/40 bg-rose-500/10 text-rose-200",
-    info: "border-white/15 bg-white/5 text-zinc-300",
+    success: SEMANTIC_STATUS_STYLES.success,
+    warning: SEMANTIC_STATUS_STYLES.warning,
+    error: SEMANTIC_STATUS_STYLES.error,
+    info: SEMANTIC_STATUS_STYLES.info,
 };
 
 export default function CommandBar({
