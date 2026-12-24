@@ -1,10 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
+import { useNavigate } from "react-router-dom";
 import { apiFetch } from "../lib/api";
+import {
+  BTN_DESTRUCTIVE,
+  BTN_PRIMARY,
+  BTN_SECONDARY,
+  GLASS_PANEL,
+  INPUT_CLASS,
+  PAGE_SHELL_CLASS,
+  PAGE_SHELL_STYLE,
+} from "../lib/uiTheme";
+import { EmptyStateCard, ErrorBanner, InlineSpinner, SkeletonGrid } from "../components/UiFeedback";
 import useDocumentTitleScramble from "../hooks/useDocumentTitleScramble";
-
-const GLASS_PANEL =
-  "rounded-3xl border border-white/10 bg-[rgba(255,255,255,0.03)] backdrop-blur-xl shadow-[0_8px_40px_rgba(0,0,0,0.45)]";
 
 const panelStaggerVariants = {
   hidden: {},
@@ -49,6 +57,7 @@ function rateClass(rate) {
 
 export default function HistoryPage() {
   useDocumentTitleScramble("Focus Buddy | Focus Session History");
+  const navigate = useNavigate();
 
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
@@ -56,10 +65,12 @@ export default function HistoryPage() {
   const [selectedSession, setSelectedSession] = useState(null);
   const [sessionSummary, setSessionSummary] = useState(null);
   const [summaryStatus, setSummaryStatus] = useState("");
-  const [status, setStatus] = useState("Loading history...");
+  const [status, setStatus] = useState("");
+  const [historyError, setHistoryError] = useState("");
   const [overview, setOverview] = useState(null);
-  const [overviewStatus, setOverviewStatus] = useState("Loading analytics...");
-  const [isLoading, setIsLoading] = useState(false);
+  const [isOverviewLoading, setIsOverviewLoading] = useState(true);
+  const [overviewError, setOverviewError] = useState("");
+  const [isLoading, setIsLoading] = useState(true);
   const [summary, setSummary] = useState({
     total_sessions: 0,
     avg_focus_rate: 0,
@@ -76,22 +87,25 @@ export default function HistoryPage() {
   }, [fromDate, toDate]);
 
   async function loadOverview() {
-    setOverviewStatus("Loading analytics...");
+    setIsOverviewLoading(true);
+    setOverviewError("");
     try {
       const { response, payload } = await apiFetch("/api/analytics/overview", { method: "GET" });
       if (!response.ok) {
         throw new Error(payload?.detail || payload?.error || "Could not load analytics");
       }
       setOverview(payload);
-      setOverviewStatus("");
     } catch (error) {
       setOverview(null);
-      setOverviewStatus(error.message || "Unable to load analytics.");
+      setOverviewError(error.message || "Unable to load analytics.");
+    } finally {
+      setIsOverviewLoading(false);
     }
   }
 
   async function loadHistory() {
     setIsLoading(true);
+    setHistoryError("");
     try {
       const { response, payload } = await apiFetch(`/api/sessions${query}`, { method: "GET" });
       if (!response.ok) {
@@ -101,16 +115,17 @@ export default function HistoryPage() {
 
       const rows = Array.isArray(payload?.sessions) ? payload.sessions : [];
       const nextSummary = payload?.summary || {};
+      const safeRate = Number(nextSummary.avg_focus_rate);
       setSessions(rows);
       setSummary({
-        total_sessions: Number(nextSummary.total_sessions || 0),
-        avg_focus_rate: Number(nextSummary.avg_focus_rate || 0),
-        total_focus_ms: Number(nextSummary.total_focus_ms || 0),
-        total_distractions: Number(nextSummary.total_distractions || 0),
+        total_sessions: Number(nextSummary.total_sessions || 0) || 0,
+        avg_focus_rate: Number.isFinite(safeRate) ? safeRate : 0,
+        total_focus_ms: Number(nextSummary.total_focus_ms || 0) || 0,
+        total_distractions: Number(nextSummary.total_distractions || 0) || 0,
       });
-      setStatus(rows.length ? "History loaded." : "No sessions found for selected range.");
+      setStatus(rows.length ? "History loaded." : "");
     } catch (error) {
-      setStatus(error.message || "Unable to load session history right now.");
+      setHistoryError(error.message || "Unable to load session history right now.");
       setSessions([]);
     } finally {
       setIsLoading(false);
@@ -173,21 +188,14 @@ export default function HistoryPage() {
       await loadHistory();
       setStatus("All focus session history deleted.");
     } catch (error) {
-      setStatus(error.message || "Failed to delete history.");
+      setHistoryError(error.message || "Failed to delete history.");
     } finally {
       setIsLoading(false);
     }
   }
 
   return (
-    <section
-      className="min-h-screen px-4 pb-10 pt-4 text-zinc-100 md:px-8"
-      style={{
-        backgroundColor: "#0a0a0c",
-        backgroundImage:
-          "radial-gradient(circle at 20% 10%, rgba(0,255,255,0.08), transparent 35%), radial-gradient(circle at 80% 25%, rgba(255,255,255,0.06), transparent 30%), radial-gradient(circle at 50% 90%, rgba(0,255,255,0.06), transparent 35%)",
-      }}
-    >
+    <section className={PAGE_SHELL_CLASS} style={PAGE_SHELL_STYLE}>
       <motion.div className="mx-auto grid max-w-7xl gap-4" variants={panelStaggerVariants} initial="hidden" animate="visible">
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5`}>
           <h1 className="text-xl font-semibold text-cyan-100">Focus Session History</h1>
@@ -198,13 +206,15 @@ export default function HistoryPage() {
               type="date"
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
-              className="h-10 rounded-xl border border-white/20 bg-black/30 px-3 text-sm text-zinc-100"
+              aria-label="Filter from date"
+              className={INPUT_CLASS}
             />
             <input
               type="date"
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
-              className="h-10 rounded-xl border border-white/20 bg-black/30 px-3 text-sm text-zinc-100"
+              aria-label="Filter to date"
+              className={INPUT_CLASS}
             />
             <button
               type="button"
@@ -212,34 +222,50 @@ export default function HistoryPage() {
                 setFromDate("");
                 setToDate("");
               }}
-              className="h-10 rounded-xl border border-white/20 bg-white/5 px-4 text-sm text-zinc-200 hover:bg-white/10"
+              className={`${BTN_SECONDARY} h-11`}
             >
               Clear Filters
             </button>
             <button
               type="button"
+              disabled={isLoading}
               onClick={loadHistory}
-              className="h-10 rounded-xl border border-cyan-300/40 bg-cyan-300/10 px-4 text-sm text-cyan-100 hover:bg-cyan-300/20"
+              className={`${BTN_PRIMARY} h-11`}
             >
-              Refresh
+              {isLoading ? "Refreshing..." : "Refresh"}
             </button>
             <button
               type="button"
+              disabled={isLoading}
               onClick={clearHistory}
-              className="h-10 rounded-xl border border-rose-300/40 bg-rose-300/10 px-4 text-sm text-rose-100 hover:bg-rose-300/20"
+              className={`${BTN_DESTRUCTIVE} h-11`}
             >
               Delete History
             </button>
           </div>
 
-          <p className="mt-3 text-xs text-zinc-400">{status}</p>
+          <ErrorBanner message={historyError} onDismiss={() => setHistoryError("")} className="mt-3" />
+
+          {isLoading ? (
+            <div className="mt-3">
+              <InlineSpinner label="Loading session history..." />
+            </div>
+          ) : status ? (
+            <p className="mt-3 text-xs text-zinc-400">{status}</p>
+          ) : null}
         </motion.div>
 
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} p-5`}>
           <h2 className="text-sm uppercase tracking-[0.18em] text-cyan-200/80">
             All-time analytics
           </h2>
-          {overview ? (
+          {overviewError ? (
+            <ErrorBanner message={overviewError} onDismiss={() => setOverviewError("")} className="mt-3" />
+          ) : isOverviewLoading ? (
+            <div className="mt-3">
+              <SkeletonGrid count={5} columns="sm:grid-cols-2 lg:grid-cols-5" />
+            </div>
+          ) : overview ? (
             <>
               <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                 {[
@@ -294,9 +320,13 @@ export default function HistoryPage() {
               </div>
             </>
           ) : (
-            <p className={`mt-3 text-sm ${overviewStatus.startsWith("Unable") || overviewStatus.startsWith("Could not") ? "text-rose-300" : "text-zinc-400"}`}>
-              {overviewStatus}
-            </p>
+            <EmptyStateCard
+              className="mt-3"
+              title="No analytics yet"
+              description="Complete your first focus session to generate trend analytics."
+              actionLabel="Start Focus Session"
+              onAction={() => navigate("/dashboard")}
+            />
           )}
         </motion.div>
 
@@ -320,8 +350,19 @@ export default function HistoryPage() {
         </motion.div>
 
         <motion.div variants={panelIntroVariants} className={`${GLASS_PANEL} overflow-hidden p-0`}>
-          {sessions.length === 0 ? (
-            <div className="p-6 text-sm text-zinc-400">{isLoading ? "Loading..." : "No sessions found."}</div>
+          {isLoading ? (
+            <div className="p-5">
+              <SkeletonGrid count={4} columns="grid-cols-1" />
+            </div>
+          ) : sessions.length === 0 ? (
+            <div className="p-5">
+              <EmptyStateCard
+                title="No focus sessions found"
+                description={fromDate || toDate ? "No sessions match your selected date range." : "Start a focus session on the Dashboard to record your first sprint."}
+                actionLabel="Start Focus Session"
+                onAction={() => navigate("/dashboard")}
+              />
+            </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="min-w-full text-sm">

@@ -19,7 +19,7 @@ import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from starlette.middleware.wsgi import WSGIMiddleware
 
@@ -110,8 +110,7 @@ class TelemetryPayload(BaseModel):
     tamper_flags: list[str] = Field(max_length=16)
     signature: str
 
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
 
 class CalibrationSamplePayload(BaseModel):
