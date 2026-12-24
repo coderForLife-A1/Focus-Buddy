@@ -33,6 +33,7 @@ MANIFEST
 # Virtual Environments
 .env
 .venv
+.venv/
 env/
 venv/
 ENV/
@@ -136,6 +137,8 @@ coverage.xml
 # Editor and Agent directories
 # ========================
 .agents/
+.claude/
 .cursor/
+.gemini/
 .vscode/
 .idea/
