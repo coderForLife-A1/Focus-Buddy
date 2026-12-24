@@ -4,12 +4,13 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 
 ## What Can Be Done
 
-- **Focus with Cipher:** Use a built-in focus timer, enter commands, or enable supported browser speech recognition and say “Hey Cipher.”
-- **Plan your work:** Create, edit, complete, and schedule tasks with optional due dates.
-- **Review your progress:** Browse focus-session history and view task and focus-time trends in the Velocity dashboard.
+- **Focus with Cipher:** Use the hardened Cipher CLI (`help`, `clear`, `timer <1-240>`, `pause`/`resume`/`reset`, `session start [taskId]`/`session end`, `tasks`/`task add`/`task done`/`task delete`, `summarize`, `humanize`, `ask`) with `ArrowUp`/`ArrowDown` command history, state-aware session guardrails, typed terminal output logging, or supported browser speech recognition (“Hey Cipher”).
+- **Plan your work:** Create, edit, complete, and schedule tasks with optional due dates, priorities, and time estimates.
+- **Review your progress:** Browse focus-session history, per-session AI/local summaries, and view task and focus-time trends in the Velocity dashboard.
 - **Keep a calendar:** Schedule persistent focus blocks, link them to tasks, and see them alongside Indian public holidays.
 - **Summarize documents:** Paste text or upload a PDF or text file, adjust summary length, then copy or download the result as a PDF.
 - **Manage your account:** Register and sign in with local credentials; Microsoft sign-in can be enabled by configuring MSAL.
+- **Consistent UI & status feedback:** Unified semantic status palette (`FOCUSED`/success, `DISTRACTED`/`DROWSY`/warning, `TAMPERED`/error, `CALIBRATING`/info, `ABSENT`/idle) with loading skeletons, empty-state CTAs, and dismissible inline error banners.
 
 ## Technology
 
@@ -112,11 +113,23 @@ Completed focus sessions receive a persisted, user-scoped summary with a focus g
 
 ## Tests and Build
 
-Run the backend tests:
+Run the backend CV and end-to-end session tests with `pytest`:
+
+```bash
+python -m pytest tests/test_cv_engine.py tests/test_session_e2e.py -v
+```
+
+Run the full backend unit test suite:
 
 ```bash
 python -m unittest discover -s api -p 'test_*.py'
 python -m unittest discover -s tests -p 'test_*.py'
+```
+
+Run the Cipher CLI parser & guardrail unit tests (Node.js 18+):
+
+```bash
+node --test src/lib/cipherCommands.test.js
 ```
 
 Create a production frontend build:
@@ -129,16 +142,19 @@ npm run build
 
 ```text
 src/
-  components/       Shared UI and dashboards
+  components/       Shared UI, CommandBar, FocusSessionMonitor, UiFeedback, and dashboards
   context/          Authentication state
-  lib/              API and authentication helpers
+  lib/              API/auth helpers, Cipher CLI parser/guardrails (cipherCommands.js), and shared theme (uiTheme.js)
   pages/            Login and productivity pages
 api/
   auth.py           Local and Microsoft authentication
   database.py       SQLite models, setup, and migrations
   focus_monitor.py  Local OpenCV/MediaPipe focus engine and calibration
   index.py          Flask API routes
-  main.py           FastAPI server and Flask integration
+  main.py           FastAPI server (Pydantic v2) and Flask integration
   schema.sql        Database schema reference
   test_*.py         Backend tests, including headless focus-monitor tests
+tests/
+  test_cv_engine.py Headless CV classification and calibration tests
+  test_session_e2e.py Session lifecycle and HMAC anti-tamper E2E tests
 ```
