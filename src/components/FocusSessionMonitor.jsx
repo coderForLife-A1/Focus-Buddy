@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { apiFetch } from "../lib/api";
 
 const EMPTY_STATUS = {
@@ -116,7 +116,10 @@ class SessionProducer {
     }
 }
 
-export default function FocusSessionMonitor({ taskId = null, autoStartTask = false }) {
+const FocusSessionMonitor = forwardRef(function FocusSessionMonitor(
+  { taskId = null, autoStartTask = false, onSessionStateChange = null },
+  ref
+) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
@@ -376,7 +379,8 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
     return true;
   }, [flushTelemetry, stopCamera]);
 
-  const startSession = async () => {
+  const startSession = async (overrideTaskId = undefined) => {
+    const effectiveTaskId = overrideTaskId !== undefined ? overrideTaskId : taskId;
     const lifecycleVersion = lifecycleVersionRef.current;
     setBusy(true);
     setError("");
@@ -389,7 +393,7 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
       }
       const { response, payload } = await apiFetch("/api/sessions/start", {
         method: "POST",
-        body: JSON.stringify(taskId ? { task_id: taskId } : {}),
+        body: JSON.stringify(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
       });
       if (!response.ok) throw new Error(payload?.detail || "Unable to start a focus session.");
 
@@ -446,6 +450,30 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
   }, [autoStartTask, taskId]);
 
   const isLive = Boolean(runRef.current);
+
+  useEffect(() => {
+    onSessionStateChange?.({
+      state: status.state || "IDLE",
+      isLive,
+      busy,
+      tamperReason: status.tamper_reason || null,
+    });
+  }, [status.state, status.tamper_reason, isLive, busy, onSessionStateChange]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      startSession: (overrideTaskId) => startSession(overrideTaskId),
+      completeSession: () => completeSession(),
+      getState: () => ({
+        state: status.state || "IDLE",
+        isLive: Boolean(runRef.current),
+        busy,
+        tamperReason: status.tamper_reason || null,
+      }),
+    }),
+    [status.state, status.tamper_reason, busy]
+  );
 
   useEffect(() => {
     if (!isLive || sessionStartedAtRef.current === null) return undefined;
@@ -734,7 +762,9 @@ export default function FocusSessionMonitor({ taskId = null, autoStartTask = fal
         ) : null}
     </section>
   );
-}
+});
+
+export default FocusSessionMonitor;
 
 const buttonClass =
   "rounded-xl border border-cyan-300/40 bg-cyan-300/10 px-4 py-2 text-sm font-medium text-cyan-100 hover:bg-cyan-300/20 disabled:cursor-not-allowed disabled:opacity-50";

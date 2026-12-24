@@ -14,9 +14,17 @@ const commandBarVariants = {
     },
 };
 
+const FEEDBACK_STYLES = {
+    success: "border-emerald-400/35 bg-emerald-500/10 text-emerald-200",
+    warning: "border-amber-400/40 bg-amber-500/10 text-amber-200",
+    error: "border-rose-400/40 bg-rose-500/10 text-rose-200",
+    info: "border-white/15 bg-white/5 text-zinc-300",
+};
+
 export default function CommandBar({
     command,
     onCommandChange,
+    onKeyDown,
     onSubmit,
     isBusy,
     mode,
@@ -27,6 +35,7 @@ export default function CommandBar({
     runCommandBarScan,
     onIntroComplete,
     onWakeWordRetry,
+    latestFeedback,
 }) {
     const pulseClass =
         mode === "thinking"
@@ -45,6 +54,7 @@ export default function CommandBar({
     return (
         <motion.form
             onSubmit={onSubmit}
+            aria-busy={isBusy}
             className="fixed bottom-5 inset-x-0 z-30 flex justify-center px-4"
             variants={commandBarVariants}
             initial="hidden"
@@ -84,10 +94,22 @@ export default function CommandBar({
                     </div>
                 </div>
 
+                {latestFeedback ? (
+                    <div
+                        role="status"
+                        aria-live="polite"
+                        className={`mb-2 truncate rounded-lg border px-3 py-1 font-mono text-xs ${
+                            FEEDBACK_STYLES[latestFeedback.type] || FEEDBACK_STYLES.info
+                        }`}
+                    >
+                        {latestFeedback.text}
+                    </div>
+                ) : null}
+
                 <div className="relative flex items-center gap-2">
                     {command ? null : (
                         <div className="pointer-events-none absolute left-4 right-24 top-1/2 -translate-y-1/2 select-none overflow-hidden text-sm text-zinc-500">
-                            <TextScramble text="Cipher Command Bar: summarize this PRD, humanize this update, start 50 min timer..." />
+                            <TextScramble text="Cipher CLI: help, timer 25, task add <title>, session start, ask <prompt>..." />
                         </div>
                     )}
 
@@ -95,8 +117,12 @@ export default function CommandBar({
                         ref={inputRef}
                         value={command}
                         onChange={onCommandChange}
+                        onKeyDown={onKeyDown}
                         placeholder=""
-                        className="h-12 flex-1 rounded-xl border border-white/15 bg-black/30 px-4 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-cyan-300/70"
+                        aria-label="Cipher command input"
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="h-12 flex-1 rounded-xl border border-white/15 bg-black/30 px-4 font-mono text-sm text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-cyan-300/70"
                     />
 
                     <button
