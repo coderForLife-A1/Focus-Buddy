@@ -1,7 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useLocation } from "react-router-dom";
 import { apiFetch } from "../lib/api";
+import {
+  HELP_CHEAT_SHEET,
+  evaluateCommandGuardrails,
+  formatApiError,
+  formatNetworkError,
+  parseCipherCommand,
+} from "../lib/cipherCommands";
 import CommandBar from "./CommandBar";
 import FocusSessionMonitor from "./FocusSessionMonitor";
 import TextScramble from "./TextScramble";
@@ -93,6 +100,34 @@ function stripWakeWord(transcript) {
   return original.replace(/^[\s,.:;!?-]*hey\s+cipher[\s,.:;!?-]*/i, "").trim();
 }
 
+const LOG_ENTRY_STYLES = {
+  command: {
+    container: "border-cyan-400/25 bg-cyan-950/25 text-cyan-100",
+    badge: "text-cyan-300",
+    label: "CMD",
+  },
+  success: {
+    container: "border-emerald-400/35 bg-emerald-500/10 text-emerald-200",
+    badge: "text-emerald-300",
+    label: "OK",
+  },
+  warning: {
+    container: "border-amber-400/40 bg-amber-500/10 text-amber-200",
+    badge: "text-amber-300",
+    label: "WARN",
+  },
+  error: {
+    container: "border-rose-400/40 bg-rose-500/10 text-rose-200",
+    badge: "text-rose-300",
+    label: "ERR",
+  },
+  info: {
+    container: "border-white/10 bg-white/5 text-zinc-300",
+    badge: "text-zinc-400",
+    label: "INFO",
+  },
+};
+
 export default function Dashboard() {
   useDocumentTitleScramble("Focus Buddy | Cipher Dashboard");
   const location = useLocation();
@@ -102,6 +137,14 @@ export default function Dashboard() {
   const [overviewError, setOverviewError] = useState("");
   const [feed, setFeed] = useState([]);
   const [command, setCommand] = useState("");
+  const [commandHistory, setCommandHistory] = useState([]);
+  const [latestFeedback, setLatestFeedback] = useState(null);
+  const [sessionState, setSessionState] = useState({
+    state: "IDLE",
+    isLive: false,
+    busy: false,
+    tamperReason: null,
+  });
   const [durationMinutes, setDurationMinutes] = useState(25);
   const [remainingSeconds, setRemainingSeconds] = useState(25 * 60);
   const [isRunning, setIsRunning] = useState(false);
@@ -110,6 +153,10 @@ export default function Dashboard() {
   const [wakeWordStatus, setWakeWordStatus] = useState("Waiting for Hey Cipher");
   const [wakeWordSupported, setWakeWordSupported] = useState(true);
   const inputRef = useRef(null);
+  const focusMonitorRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const historyIndexRef = useRef(-1);
+  const draftCommandRef = useRef("");
   const recognitionRef = useRef(null);
   const wakeWordActiveRef = useRef(false);
   const pendingVoiceCommandRef = useRef("");
@@ -406,26 +453,86 @@ export default function Dashboard() {
     };
   }, []);
 
+  const appendLog = useCallback((type, text, role = "cipher") => {
+    const entry = {
+      id: crypto.randomUUID(),
+      role,
+      type,
+      text: String(text || ""),
+      ts: new Date().toISOString(),
+    };
+    setFeed((prevFeed) => [entry, ...prevFeed]);
+    if (type !== "command") {
+      setLatestFeedback({ type, text: entry.text.split("\n")[0] });
+    }
+    return entry.id;
+  }, []);
+
+  const clearLog = useCallback(() => {
+    setFeed([]);
+    setLatestFeedback(null);
+  }, []);
+
   const submitCipherCommand = async (rawCommand) => {
-    const trimmed = String(rawCommand || "").trim();
-    if (!trimmed || isBusy) {
+    if (inFlightRef.current || isBusy) {
       return;
     }
 
-    setFeed((prevFeed) => [
-      {
-        id: crypto.randomUUID(),
-        role: "you",
-        text: trimmed,
-        ts: new Date().toISOString(),
-      },
-      ...prevFeed,
-    ]);
+    const trimmed = String(rawCommand || "").trim();
+    const parsed = parseCipherCommand(trimmed);
+    if (parsed.kind === "EMPTY") {
+      return;
+    }
+
+    setCommandHistory((prev) => {
+      if (prev[prev.length - 1] === trimmed) return prev;
+      return [...prev.slice(-49), trimmed];
+    });
+    historyIndexRef.current = -1;
+    draftCommandRef.current = "";
     setCommand("");
+
+    if (parsed.kind === "LOCAL" && parsed.action === "CLEAR") {
+      clearLog();
+      window.setTimeout(() => inputRef.current?.focus(), 0);
+      return;
+    }
+
+    appendLog("command", trimmed, "you");
+
+    if (!parsed.ok) {
+      appendLog("error", parsed.error, "system");
+      window.setTimeout(() => inputRef.current?.focus(), 0);
+      return;
+    }
+
+    if (parsed.kind === "LOCAL" && parsed.action === "HELP") {
+      appendLog("info", HELP_CHEAT_SHEET, "system");
+      window.setTimeout(() => inputRef.current?.focus(), 0);
+      return;
+    }
+
+    const liveSession = focusMonitorRef.current?.getState?.() || sessionState;
+    const guardrail = evaluateCommandGuardrails(parsed, {
+      cvState: liveSession.state,
+      cvIsLive: liveSession.isLive,
+      cvBusy: liveSession.busy,
+      tamperReason: liveSession.tamperReason,
+      timerRunning: isRunning,
+      remainingSeconds,
+    });
+
+    if (!guardrail.allowed) {
+      appendLog(guardrail.type || "warning", guardrail.message, "system");
+      window.setTimeout(() => inputRef.current?.focus(), 0);
+      return;
+    }
+
+    inFlightRef.current = true;
     setIsBusy(true);
     setCommandBarMode("thinking");
 
-    const streamReplyToFeed = (text) =>
+    const streamReplyToFeed = (text, type = "success") =>
       new Promise((resolve) => {
         const content = String(text || "Cipher returned no response.");
         const entryId = crypto.randomUUID();
@@ -434,17 +541,13 @@ export default function Dashboard() {
           {
             id: entryId,
             role: "cipher",
+            type,
             text: "",
             ts: new Date().toISOString(),
           },
           ...prevFeed,
         ]);
-
-        if (!content) {
-          setCommandBarMode("idle");
-          resolve();
-          return;
-        }
+        setLatestFeedback({ type, text: content.split("\n")[0] });
 
         let cursor = 0;
         const step = Math.max(1, Math.ceil(content.length / 48));
@@ -470,22 +573,161 @@ export default function Dashboard() {
       });
 
     try {
+      if (parsed.action === "TIMER_START") {
+        setDurationMinutes(parsed.minutes);
+        setRemainingSeconds(parsed.minutes * 60);
+        setIsRunning(true);
+        appendLog("success", `Focus timer started for ${parsed.minutes} minutes.`, "system");
+        return;
+      }
+
+      if (parsed.action === "TIMER_PAUSE") {
+        setIsRunning(false);
+        appendLog("info", "Focus timer paused.", "system");
+        return;
+      }
+
+      if (parsed.action === "TIMER_RESUME") {
+        setIsRunning(true);
+        appendLog("success", "Focus timer resumed.", "system");
+        return;
+      }
+
+      if (parsed.action === "TIMER_RESET") {
+        setIsRunning(false);
+        setRemainingSeconds(durationMinutes * 60);
+        appendLog("info", `Focus timer reset to ${durationMinutes}:00.`, "system");
+        return;
+      }
+
+      if (parsed.action === "SESSION_START") {
+        if (!focusMonitorRef.current?.startSession) {
+          appendLog("error", "Focus monitor is not mounted.", "system");
+          return;
+        }
+        await focusMonitorRef.current.startSession(parsed.taskId ?? undefined);
+        const updated = focusMonitorRef.current.getState?.();
+        if (updated?.isLive) {
+          appendLog(
+            "success",
+            `Authenticated focus session started (${updated.state})${parsed.taskId ? ` for task #${parsed.taskId}` : ""}.`,
+            "system"
+          );
+        } else {
+          appendLog("warning", "Focus session did not start. Check camera permissions or monitor alerts.", "system");
+        }
+        return;
+      }
+
+      if (parsed.action === "SESSION_END") {
+        if (liveSession.isLive || liveSession.state === "ACTIVE" || liveSession.state === "CALIBRATING") {
+          await focusMonitorRef.current?.completeSession?.();
+          appendLog("success", "Authenticated focus session completed.", "system");
+        } else {
+          setIsRunning(false);
+          setRemainingSeconds(durationMinutes * 60);
+          appendLog("success", "Focus timer completed and reset.", "system");
+        }
+        return;
+      }
+
+      if (parsed.action === "TASK_LIST") {
+        const { response, payload } = await apiFetch("/api/tasks", {
+          method: "GET",
+          skipAuthRedirect: true,
+        });
+        if (!response.ok) {
+          appendLog("error", formatApiError(response.status, payload, "Unable to list tasks."), "system");
+          return;
+        }
+        const loaded = parseFallbackTasks(payload);
+        setTasks(loaded);
+        if (loaded.length === 0) {
+          appendLog("info", "No tasks found. Add one with: task add <title>", "system");
+        } else {
+          const lines = loaded.slice(0, 8).map((t) => {
+            const done = t.status === "completed" || t.isDone;
+            return `  #${t.id} [${done ? "DONE" : "OPEN"}] ${t.title}`;
+          });
+          const extra = loaded.length > 8 ? `\n  ...and ${loaded.length - 8} more` : "";
+          appendLog("info", `Synced ${loaded.length} task(s):\n${lines.join("\n")}${extra}`, "system");
+        }
+        return;
+      }
+
+      if (parsed.action === "TASK_ADD") {
+        const { response, payload } = await apiFetch("/api/tasks", {
+          method: "POST",
+          skipAuthRedirect: true,
+          body: JSON.stringify({ title: parsed.title }),
+        });
+        if (!response.ok) {
+          appendLog("error", formatApiError(response.status, payload, "Unable to create task."), "system");
+          return;
+        }
+        const created = payload?.task;
+        if (created) {
+          setTasks((prev) => [created, ...prev]);
+          appendLog("success", `Created task #${created.id}: "${created.title}"`, "system");
+        } else {
+          appendLog("success", `Created task: "${parsed.title}"`, "system");
+        }
+        return;
+      }
+
+      if (parsed.action === "TASK_DONE") {
+        const { response, payload } = await apiFetch(`/api/tasks/${parsed.taskId}`, {
+          method: "PATCH",
+          skipAuthRedirect: true,
+          body: JSON.stringify({ status: "completed" }),
+        });
+        if (!response.ok) {
+          appendLog("error", formatApiError(response.status, payload, `Unable to complete task #${parsed.taskId}.`), "system");
+          return;
+        }
+        const updatedTask = payload?.task;
+        setTasks((prev) =>
+          prev.map((item) => (item.id === parsed.taskId ? updatedTask || { ...item, status: "completed", isDone: true } : item))
+        );
+        appendLog("success", `Completed task #${parsed.taskId}.`, "system");
+        return;
+      }
+
+      if (parsed.action === "TASK_DELETE") {
+        const { response, payload } = await apiFetch(`/api/tasks/${parsed.taskId}`, {
+          method: "DELETE",
+          skipAuthRedirect: true,
+        });
+        if (!response.ok) {
+          appendLog("error", formatApiError(response.status, payload, `Unable to delete task #${parsed.taskId}.`), "system");
+          return;
+        }
+        setTasks((prev) => prev.filter((item) => item.id !== parsed.taskId));
+        appendLog("success", `Deleted task #${parsed.taskId}.`, "system");
+        return;
+      }
+
+      // AI commands (SUMMARIZE, HUMANIZE, ASK)
+      const messageForApi =
+        parsed.action === "SUMMARIZE"
+          ? `summarize: ${parsed.text}`
+          : parsed.action === "HUMANIZE"
+            ? `humanize: ${parsed.text}`
+            : parsed.text;
+
       const { response, payload } = await apiFetch("/api/cipher", {
         method: "POST",
-        body: JSON.stringify({ message: trimmed, text: trimmed, timerMinutes: durationMinutes }),
+        skipAuthRedirect: true,
+        body: JSON.stringify({
+          message: messageForApi,
+          text: parsed.text,
+          timerMinutes: durationMinutes,
+        }),
       });
 
       if (!response.ok) {
-        throw new Error(payload?.error || "Cipher request failed");
-      }
-
-      const timerAction = String(payload?.command?.action || payload?.command?.type || "").toUpperCase();
-      if (payload?.intent === "[TIMER]" && timerAction === "START_TIMER") {
-        const minutes = Number(payload?.command?.duration || payload?.command?.minutes || durationMinutes);
-        const safeMinutes = Number.isFinite(minutes) ? Math.max(1, Math.min(240, minutes)) : 25;
-        setDurationMinutes(safeMinutes);
-        setRemainingSeconds(safeMinutes * 60);
-        setIsRunning(true);
+        appendLog("error", formatApiError(response.status, payload, "Cipher request failed."), "cipher");
+        return;
       }
 
       const fallbackTasks = parseFallbackTasks(payload);
@@ -493,19 +735,13 @@ export default function Dashboard() {
         setTasks(fallbackTasks);
       }
 
-      await streamReplyToFeed(payload?.reply);
+      const replyType = payload?.warning ? "warning" : "success";
+      await streamReplyToFeed(payload?.reply, replyType);
     } catch (err) {
-      setCommandBarMode("idle");
-      setFeed((prevFeed) => [
-        {
-          id: crypto.randomUUID(),
-          role: "cipher",
-          text: `Cipher error: ${err.message}`,
-          ts: new Date().toISOString(),
-        },
-        ...prevFeed,
-      ]);
+      appendLog("error", formatNetworkError(err), "system");
     } finally {
+      inFlightRef.current = false;
+      setCommandBarMode("idle");
       setIsBusy(false);
       window.setTimeout(() => inputRef.current?.focus(), 0);
     }
@@ -513,12 +749,37 @@ export default function Dashboard() {
 
   const onCommandSubmit = async (event) => {
     event.preventDefault();
-    const trimmed = command.trim();
-    if (!trimmed || isBusy) {
+    if (inFlightRef.current || isBusy) {
+      return;
+    }
+    await submitCipherCommand(command);
+  };
+
+  const handleCommandKeyDown = (event) => {
+    if (event.key === "ArrowUp") {
+      if (commandHistory.length === 0) return;
+      event.preventDefault();
+      if (historyIndexRef.current === -1) {
+        draftCommandRef.current = command;
+        historyIndexRef.current = commandHistory.length - 1;
+      } else if (historyIndexRef.current > 0) {
+        historyIndexRef.current -= 1;
+      }
+      setCommand(commandHistory[historyIndexRef.current]);
       return;
     }
 
-    await submitCipherCommand(trimmed);
+    if (event.key === "ArrowDown") {
+      if (historyIndexRef.current === -1) return;
+      event.preventDefault();
+      if (historyIndexRef.current < commandHistory.length - 1) {
+        historyIndexRef.current += 1;
+        setCommand(commandHistory[historyIndexRef.current]);
+      } else {
+        historyIndexRef.current = -1;
+        setCommand(draftCommandRef.current);
+      }
+    }
   };
 
   const progressPct = ((durationMinutes * 60 - remainingSeconds) / Math.max(1, durationMinutes * 60)) * 100;
@@ -722,37 +983,66 @@ export default function Dashboard() {
         </motion.section>
 
         <motion.section variants={panelIntroVariants} className={`${GLASS_PANEL} p-5 md:col-span-3`}>
-          <h2 className="mb-3 text-sm uppercase tracking-[0.22em] text-cyan-200/80">
-            <TextScramble text="CIPHER INTELLIGENCE" />
-          </h2>
-          <div className="space-y-2 overflow-y-auto pr-1" style={{ maxHeight: "68vh" }}>
-            {feed.length === 0 ? (
-              <p className="text-sm text-zinc-400">No recent assistant activity.</p>
-            ) : feed.map((entry) => (
-              <article
-                key={entry.id}
-                className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-zinc-100"
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="text-sm uppercase tracking-[0.22em] text-cyan-200/80">
+              <TextScramble text="CIPHER INTELLIGENCE" />
+            </h2>
+            {feed.length > 0 ? (
+              <button
+                type="button"
+                onClick={clearLog}
+                className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] uppercase tracking-wider text-zinc-300 hover:bg-white/10"
               >
-                <p className="mb-1 text-[11px] uppercase tracking-[0.16em] text-zinc-400">
-                  <TextScramble text={String(entry.role || "").toUpperCase()} />
-                </p>
-                <p className="leading-relaxed text-zinc-100">
-                  <TextScramble text={entry.text} />
-                </p>
-              </article>
-            ))}
+                Clear
+              </button>
+            ) : null}
+          </div>
+          <div
+            role="log"
+            aria-live="polite"
+            aria-label="Cipher command output log"
+            className="space-y-2 overflow-y-auto pr-1"
+            style={{ maxHeight: "68vh" }}
+          >
+            {feed.length === 0 ? (
+              <p className="font-mono text-xs text-zinc-400">
+                Ready. Type &quot;help&quot; in the command bar for available commands.
+              </p>
+            ) : (
+              feed.map((entry) => {
+                const style = LOG_ENTRY_STYLES[entry.type] || LOG_ENTRY_STYLES.info;
+                return (
+                  <article
+                    key={entry.id}
+                    data-log-type={entry.type || "info"}
+                    className={`rounded-2xl border px-3 py-2 font-mono text-xs ${style.container}`}
+                  >
+                    <p className={`mb-1 text-[10px] font-semibold uppercase tracking-[0.16em] ${style.badge}`}>
+                      {entry.type === "command" ? "> YOU" : `${style.label} · ${String(entry.role || "cipher").toUpperCase()}`}
+                    </p>
+                    <p className="whitespace-pre-wrap break-words leading-relaxed">{entry.text}</p>
+                  </article>
+                );
+              })
+            )}
           </div>
         </motion.section>
       </motion.div>
 
       <FocusSessionMonitor
+        ref={focusMonitorRef}
         taskId={location.state?.focusTaskId ?? null}
         autoStartTask={Boolean(location.state?.focusTaskId)}
+        onSessionStateChange={setSessionState}
       />
 
       <CommandBar
         command={command}
-        onCommandChange={(event) => setCommand(event.target.value)}
+        onCommandChange={(event) => {
+          historyIndexRef.current = -1;
+          setCommand(event.target.value);
+        }}
+        onKeyDown={handleCommandKeyDown}
         onSubmit={onCommandSubmit}
         isBusy={isBusy}
         mode={commandBarMode}
@@ -763,6 +1053,7 @@ export default function Dashboard() {
         runCommandBarScan={runCommandBarScan}
         onIntroComplete={handleCommandBarIntroComplete}
         onWakeWordRetry={handleWakeWordRetry}
+        latestFeedback={latestFeedback}
       />
     </div>
   );
