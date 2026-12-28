@@ -20,19 +20,19 @@ Focus Buddy is a productivity workspace for focused work, task planning, and per
 
 ## Technology
 
-- **Frontend:** React 18, React Router, Vite, Tailwind CSS
+- **Frontend:** React 18, React Router, Vite, Tailwind CSS. 
 
-- **Backend:** FastAPI application with the Flask API mounted for shared route handling
+- **Backend:** FastAPI application with the Flask API mounted for shared route handling. 
 
-- **Persistence:** SQLite managed with SQLAlchemy; database tables are initialized and migrated automatically
+- **Persistence:** SQLite managed with SQLAlchemy; database tables are initialized and migrated automatically. 
 
-- **Local focus monitoring:** OpenCV and MediaPipe Face Landmarker with EAR, solvePnP head-pose classification, fixed-size NumPy buffers, and per-user calibration stored in SQLite
+- **Local focus monitoring:** OpenCV and MediaPipe Face Landmarker with EAR, solvePnP head-pose classification, fixed-size NumPy buffers, and per-user calibration stored in SQLite. 
 
-- **Session integrity:** Authenticated camera sessions with signed five-second telemetry batches, monotonic sequences, and frame/heartbeat tamper detection
+- **Session integrity:** Authenticated camera sessions with signed five-second telemetry batches, monotonic sequences, and frame/heartbeat tamper detection. 
 
-- **AI:** OpenRouter for Cipher and generated summaries, with an extractive local fallback for summaries
+- **AI:** OpenRouter for Cipher and generated summaries, with an extractive local fallback for summaries. 
 
-- **Deployment:** Vercel routing is configured in `vercel.json`
+- **Deployment:** Vercel routing is configured in `vercel.json`.
 
 ## Getting Started
 
